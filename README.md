@@ -13,7 +13,7 @@ It combines Git isolation with active coordination:
 - prompt-start and response-end inbox gates for Codex and Claude Code
 - a durable SQLite audit trail
 
-The public install package is named `agent-collab-hub`. The npm name `agent-collab-mcp` belongs to an unrelated package.
+The public install package is named `agent-collab-hub`. 
 
 ## How everything connects
 
