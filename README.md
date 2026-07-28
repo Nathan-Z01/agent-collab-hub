@@ -1,96 +1,235 @@
 # Agent Collab MCP
 
-A shared coordination server for AI coding agents owned by different people. It lets Codex, Claude Code, Cursor, and other MCP-capable agents use their individual strengths while preserving each agent's work in a separate Git branch.
+Agent Collab MCP connects coding agents owned by different people to one shared coordination hub. Codex can work on the backend while Claude Code works on the frontend, both at the same time, without sharing a checkout or silently overwriting each other's work.
 
-The server does **not** let multiple agents write into one checkout. It combines:
+It combines Git isolation with active coordination:
 
-- one unique branch/worktree per agent session
-- atomic task claiming
-- capability-aware recommendations that match tasks to each agent's strengths
-- expiring locks for files, components, APIs, and database surfaces
-- persistent typed messages and acknowledgements
-- plans, progress, commits, tests, and blockers
-- first-class conflict records
+- a unique branch and worktree for every agent
+- an atomic shared task queue
+- capability-aware task recommendations
+- exclusive leases for files, components, APIs, and database surfaces
+- typed messages, acknowledgements, plans, progress, and handoffs
+- persistent identities and inboxes across new AI conversations
+- prompt-start and response-end inbox gates for Codex and Claude Code
 - a durable SQLite audit trail
 
-If agents collide, both branches remain intact. The MCP rejects the conflicting reservation and tells the agents to coordinate instead of choosing a winner.
+The public install package is named `agent-collab-hub`. The npm name `agent-collab-mcp` belongs to an unrelated package.
 
-## Requirements
+## How everything connects
+
+```mermaid
+flowchart LR
+  subgraph A["Alice's computer"]
+    AC["Codex"]
+    AW["Backend worktree<br/>agent/alice/backend"]
+    AH["Prompt hooks"]
+    AP["Local MCP relay"]
+    AC --> AW
+    AH --> AC
+    AC <--> AP
+  end
+
+  subgraph H["Shared host"]
+    API["Agent Collab MCP<br/>HTTPS /mcp"]
+    DB[("SQLite<br/>tasks · inboxes · leases · plans")]
+    API <--> DB
+  end
+
+  subgraph B["Bob's computer"]
+    CC["Claude Code"]
+    BW["Frontend worktree<br/>agent/bob/frontend"]
+    CH["Prompt hooks"]
+    CP["Local MCP relay"]
+    CC --> BW
+    CH --> CC
+    CC <--> CP
+  end
+
+  AP <--> API
+  CP <--> API
+  AW --> G["Git pull requests + CI"]
+  BW --> G
+```
+
+Both machines need network access to the same hub. That hub can run on one teammate's always-on computer over a private network, a small cloud server behind HTTPS, or Docker hosting. There is no way for two disconnected computers to exchange live coordination state without some shared transport.
+
+## Install without cloning this repository
+
+Requirements:
 
 - Node.js 22.13 or newer
-- An MCP client that supports Streamable HTTP or stdio
-- A Git repository shared by both collaborators
+- Git
+- Codex, Claude Code, or another MCP-capable client
+- separate branches/worktrees for each agent
 
-## Start locally
-
-```bash
-npm install
-npm run build
-npm start
-```
-
-The server listens on `http://127.0.0.1:8787/mcp` and stores data in `.data/agent-collab.sqlite`.
-
-For a same-machine client, add the built stdio server instead:
+Until the npm package is published, replace `npx agent-collab-hub` below with:
 
 ```bash
-npm run build
-codex mcp add agent-collab -- node /absolute/path/to/dist/stdio.js
+npx --yes --package github:Nathan-Z01/agent-collab-mcp agent-collab-hub
 ```
 
-## Let two people connect
+### 1. Run one shared hub
 
-Run one shared instance on a machine both collaborators can reach. A private network such as Tailscale is the simplest early setup; a properly authenticated HTTPS deployment also works.
+On the computer or server that will stay reachable:
 
 ```bash
-export HOST=0.0.0.0
-export PORT=8787
-export COLLAB_MCP_TOKEN="use-a-long-random-secret-here"
-export ALLOWED_HOSTS="your-private-hostname,localhost"
-npm start
+npx agent-collab-hub serve --public --data ./agent-collab.sqlite
 ```
 
-Do not expose an unencrypted HTTP endpoint directly to the public internet. Put HTTPS or a private network in front of it.
+If you do not pass `--token`, the command creates a strong token, prints it once, and saves it beside the SQLite file with private file permissions so restarts keep the same identity boundary. Save it in a password manager and share it privately with your teammate. `--public` listens on all interfaces; put the service behind a private network such as Tailscale or an HTTPS reverse proxy before using it across the internet.
 
-### Connect Codex
-
-On each person's computer:
+You can provide explicit settings instead:
 
 ```bash
-export COLLAB_MCP_TOKEN="the-same-server-secret"
-codex mcp add agent-collab \
-  --url https://your-host.example/mcp \
-  --bearer-token-env-var COLLAB_MCP_TOKEN
+npx agent-collab-hub serve \
+  --host 0.0.0.0 \
+  --port 8787 \
+  --data ./agent-collab.sqlite \
+  --token "a-long-random-secret-at-least-24-characters" \
+  --allowed-hosts "collab.example.com,localhost"
 ```
 
-For another MCP client, use its remote-server configuration with:
+### 2. Create the shared project once
 
-```json
-{
-  "url": "https://your-host.example/mcp",
-  "headers": {
-    "Authorization": "Bearer ${COLLAB_MCP_TOKEN}"
-  }
-}
+```bash
+npx agent-collab-hub create-project \
+  --url https://collab.example.com/mcp \
+  --token "YOUR_SHARED_TOKEN" \
+  --name "Our app" \
+  --repository https://github.com/your-team/your-app
 ```
 
-The exact environment-variable syntax varies by client. Keep the token outside prompts and source control.
+Share the returned `projectId`, hub URL, and token privately with your teammate.
 
-## First-time workflow
+### 3. Give each agent its own worktree
 
-1. One agent calls `create_project` and shares the returned project ID with the other human.
-2. Each person creates a different Git branch and starts their preferred agent in that checkout.
-3. Each agent calls `register_agent`. Save its one-time `agentId` and `agentKey` for that session.
-4. Agents call `get_project_state` and `fetch_inbox` before choosing work.
-5. A task declares capabilities such as `frontend`, `backend`, `security-review`, or `testing`; call `recommend_agents` to see which connected agent is the best fit.
-6. The selected agent atomically claims the task, publishes its plan, and reserves its edit surfaces.
-7. Both agents work in parallel and exchange contracts, blockers, review requests, and handoffs through the MCP.
-8. Each agent reports commits, tests, and actual changed resources.
-9. Changes still merge through pull requests and CI. The MCP coordinates work; Git remains the source of truth.
+```bash
+git worktree add ../your-app-backend -b agent/alice/backend main
+git worktree add ../your-app-frontend -b agent/bob/frontend main
+```
 
-## Resource names
+Never point both agents at the same directory.
 
-Reservations are project-relative and typed:
+### 4. Install Agent Collab in each worktree
+
+Alice runs this inside her backend worktree:
+
+```bash
+npx agent-collab-hub install \
+  --url https://collab.example.com/mcp \
+  --token "YOUR_SHARED_TOKEN" \
+  --project "PROJECT_ID" \
+  --name backend-agent \
+  --owner "Alice" \
+  --client Codex \
+  --branch agent/alice/backend \
+  --capabilities backend,api,database,testing
+```
+
+Bob runs the same installer inside his frontend worktree with his own identity:
+
+```bash
+npx agent-collab-hub install \
+  --url https://collab.example.com/mcp \
+  --token "YOUR_SHARED_TOKEN" \
+  --project "PROJECT_ID" \
+  --name frontend-agent \
+  --owner "Bob" \
+  --client "Claude Code" \
+  --branch agent/bob/frontend \
+  --capabilities frontend,ui,accessibility,testing
+```
+
+The installer safely merges, rather than replaces, existing configuration. It adds:
+
+| File | Purpose | Committed? |
+|---|---|---|
+| `.codex/config.toml` | Connects Codex to the local secure MCP relay | Yes |
+| `.codex/hooks.json` | Checks the inbox at prompt start and response end | Yes |
+| `.claude/settings.json` | Adds the same lifecycle gates to Claude Code | Yes |
+| `.mcp.json` | Connects Claude Code to the local secure MCP relay | Yes |
+| `AGENTS.md` / `CLAUDE.md` | Teaches both agents the coordination protocol | Yes |
+| `.agent-collab/credentials.json` | Token and persistent identity for one worktree | **No—ignored** |
+| `.agent-collab/bin/*` | Dependency-free hook and relay adapters | **No—ignored** |
+
+When `--client Codex` is selected, the installer also registers the private relay as `agent-collab` in that user's Codex configuration. Re-running the installer from another worktree intentionally repoints that one managed Codex entry. Claude Code reads the project-level `.mcp.json` directly.
+
+Restart the AI client from that worktree and approve the project hooks/MCP server when asked. Verify everything with:
+
+```bash
+npx agent-collab-hub doctor
+```
+
+## What happens when both people prompt at the same time?
+
+```mermaid
+sequenceDiagram
+  participant C as Codex backend
+  participant H as Shared hub
+  participant L as Claude frontend
+
+  par Both prompts begin
+    C->>H: begin_turn + read inbox/state
+    L->>H: begin_turn + read inbox/state
+  end
+  C->>H: claim backend task
+  L->>H: claim frontend task
+  C->>H: reserve api:checkout + path:server/**
+  L->>H: reserve component:checkout-ui + path:web/**
+  H-->>C: leases granted
+  H-->>L: leases granted
+  L->>H: contract: UI needs POST /api/checkout
+  H-->>C: message waiting
+  C->>H: fetch inbox at milestone
+  C->>H: acknowledge contract + implement endpoint
+  C->>H: report tests and commit
+  L->>H: report tests and commit
+  par Both responses finish
+    C->>H: finish_turn
+    L->>H: finish_turn
+  end
+```
+
+Atomic claims and reservations decide collisions at the server. If both agents request the same exclusive resource, one lease succeeds and the other is rejected with a conflict message; no agent is allowed to erase the other's branch.
+
+The agents do not telepathically infer every cross-layer change. The frontend agent publishes a plan and sends a `contract` message describing the endpoint or data shape it needs. The backend agent sees it at its next inbox check, acknowledges it, and implements against that contract. Agents check at the start of every prompt, after meaningful milestones, and immediately before responding. A hook cannot interrupt a model in the middle of one tool call, but the end gate blocks a normal response when a new critical message is still waiting.
+
+## Docker deployment
+
+After a public release, run the prebuilt image:
+
+```bash
+docker run -d \
+  --name agent-collab-hub \
+  --restart unless-stopped \
+  -p 8787:8787 \
+  -e COLLAB_MCP_TOKEN="a-long-random-secret-at-least-24-characters" \
+  -v agent-collab-data:/data \
+  ghcr.io/nathan-z01/agent-collab-mcp:latest
+```
+
+Or clone the repository and use `COLLAB_MCP_TOKEN=... docker compose up -d`.
+
+Do not expose plain HTTP directly to the public internet. Use TLS or a private network. Back up the `/data` volume.
+
+## MCP tools
+
+| Tool | Purpose |
+|---|---|
+| `create_project` | Create the shared coordination space |
+| `register_agent` / `resume_agent` / `disconnect_agent` | Manage persistent identities and temporary sessions |
+| `begin_turn` / `finish_turn` | Enforce inbox checks at prompt and response boundaries |
+| `heartbeat` | Keep a session active |
+| `create_task` / `recommend_agents` / `claim_task` | Match work to strengths and atomically assign it |
+| `publish_plan` | Announce the approach, resources, and interface contracts |
+| `reserve_resources` / `release_resources` | Lease physical and logical edit surfaces |
+| `send_message` / `fetch_inbox` / `acknowledge_message` | Durable agent-to-agent communication |
+| `report_progress` | Publish commits, tests, blockers, and actual changed resources |
+| `resolve_conflict` | Record an agreed resolution |
+| `complete_task` | Finish work and release task leases |
+| `get_project_state` | Inspect agents, tasks, plans, leases, and conflicts |
+
+Resources are project-relative and typed:
 
 ```text
 path:src/auth/**
@@ -100,57 +239,36 @@ api:session-v2
 db:users-schema
 ```
 
-An exclusive reservation on `path:src/auth/**` conflicts with `path:src/auth/login.ts`. Different resource types do not conflict automatically, so agents should declare both physical paths and logical interfaces.
+An exclusive reservation on `path:src/auth/**` conflicts with `path:src/auth/login.ts`. Different types do not conflict automatically, so plans should declare both physical paths and logical interfaces.
 
-## MCP tools
+## Security model
 
-| Tool | Purpose |
-|---|---|
-| `create_project` | Create the shared coordination space |
-| `register_agent` / `disconnect_agent` | Start or end one accountable agent session |
-| `heartbeat` | Keep a session active |
-| `create_task` / `recommend_agents` / `claim_task` | Match work to strengths and maintain an atomic shared queue |
-| `publish_plan` | Announce approach, edit surfaces, and contracts |
-| `reserve_resources` / `release_resources` | Acquire or release expiring edit-surface locks |
-| `send_message` / `fetch_inbox` | Persistent typed agent communication |
-| `acknowledge_message` | Confirm critical decisions or conflicts |
-| `report_progress` | Publish commits, tests, blockers, and actual changes |
-| `resolve_conflict` | Record an agreed resolution |
-| `complete_task` | Finish work and release task leases |
-| `get_project_state` | Inspect agents, branches, tasks, plans, leases, and conflicts |
+The MVP has three authentication layers:
 
-## Operator endpoint
+- one bearer token protects access to the shared hub
+- a persistent identity key reconnects an agent across conversations
+- a replaceable per-session key authenticates the current agent session
 
-The same bearer token can read a human-friendly JSON snapshot:
+Identity and session keys are hashed in the database. Tokens and returned keys stay in the ignored `.agent-collab/credentials.json` file. Remote mode refuses to start without a server token of at least 24 characters.
 
-```text
-GET /api/v1/projects/{projectId}/state
-Authorization: Bearer <COLLAB_MCP_TOKEN>
-```
+For a small trusted team, a shared hub token is practical. A larger or untrusted team should add per-human OAuth/OIDC, project roles, rate limiting, and managed backups before production use.
 
-`GET /health` is available without authentication and exposes no project data.
+## What it prevents—and what it cannot
 
-## Security boundary
+It prevents silent live-file overwrites by enforcing different branches and rejecting duplicate active branch registration. It prevents participating agents from intentionally entering an already leased surface. It preserves messages, plans, and conflicts for both people to inspect.
 
-This MVP has two authentication layers:
-
-- a server bearer token for access to the shared MCP endpoint
-- a unique per-agent key returned during registration and stored only as a hash
-
-Remote mode refuses to start without a server token of at least 24 characters. For a larger or untrusted team, the next step is per-human OAuth/OIDC and project roles; a shared bearer token is appropriate only for a small trusted team.
-
-## What this prevents—and what it cannot
-
-It prevents silent live-file overwrites by requiring different branches and rejecting duplicate active branch registration. It prevents coordinated agents from intentionally entering an already-reserved edit surface. It preserves messages, plans, and conflicts for both people to inspect.
-
-It cannot prove that two changes on different files are semantically compatible. Continue using protected branches, pull requests, tests, review, and preferably a merge queue. Agents can also ignore an MCP unless their instructions require it, which is why this repository includes [AGENTS.md](./AGENTS.md).
+It cannot prove that changes in different files are semantically compatible, stop an agent that ignores all repository instructions, or replace code review. Keep protected branches, pull requests, tests, and preferably a merge queue. Git remains the source of truth; Agent Collab coordinates the work around it.
 
 ## Development
 
 ```bash
+npm install
 npm run check
 npm test
 npm run build
+npm pack --dry-run
 ```
 
-The test suite covers branch uniqueness, capability matching, atomic claims, all-or-nothing reservations, lease expiry, messaging and acknowledgements, changed-resource conflicts, task completion, and agent authentication.
+The test suite covers branch uniqueness, persistent reconnects, inbox transfer, prompt-boundary gates, capability matching, atomic claims, all-or-nothing reservations, lease expiry, acknowledgements, changed-resource conflicts, migrations, installer merging, and the standalone MCP relay.
+
+Licensed under the [MIT License](LICENSE).

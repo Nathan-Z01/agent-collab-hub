@@ -1,20 +1,57 @@
 {
-  "name": "agent-collab-mcp",
-  "version": "0.1.0",
+  "name": "agent-collab-hub",
+  "version": "0.2.0",
   "description": "A shared MCP coordination server for AI coding agents working on the same project.",
   "type": "module",
-  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nathan-Z01/agent-collab-mcp.git"
+  },
+  "homepage": "https://github.com/Nathan-Z01/agent-collab-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/Nathan-Z01/agent-collab-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "ai-agents",
+    "codex",
+    "claude-code",
+    "collaboration",
+    "git-worktrees"
+  ],
+  "bin": {
+    "agent-collab-hub": "bin/agent-collab-hub.mjs",
+    "agent-collab": "bin/agent-collab-hub.mjs"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "scripts/agent-collab-hook.mjs",
+    "scripts/agent-collab-proxy.mjs",
+    "scripts/clean-dist.mjs",
+    "templates/",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "engines": {
     "node": ">=22.13.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json",
     "check": "tsc -p tsconfig.json --noEmit",
+    "cli": "npm run build && node bin/agent-collab-hub.mjs",
     "dev": "tsx watch src/http.ts",
     "start": "node dist/http.js",
     "start:stdio": "node dist/stdio.js",
     "test": "tsx --test test/**/*.test.ts",
-    "test:watch": "tsx --test --watch test/**/*.test.ts"
+    "test:watch": "tsx --test --watch test/**/*.test.ts",
+    "prepack": "npm run check && npm test && npm run build",
+    "prepare": "npm run build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

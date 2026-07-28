@@ -1,7 +1,8 @@
 node_modules
 dist
-.data
 .git
-.env
-test
-*.md
+.data
+.agent-collab
+*.sqlite*
+coverage
+npm-debug.log*

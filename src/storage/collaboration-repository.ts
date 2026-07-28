@@ -7,8 +7,10 @@ import { DomainError } from "../domain/errors.js";
 import { resourcesOverlap } from "../domain/resources.js";
 import type {
   Agent,
+  AgentIdentity,
   AgentStatus,
   ConflictRecord,
+  CoordinationTurn,
   Message,
   MessageKind,
   Plan,
@@ -34,8 +36,33 @@ export interface RegisterAgentInput {
   baseCommit: string | null;
   capabilities: string[];
   agentKeyHash: string;
+  identityKeyHash: string;
   now: number;
   staleBefore: number;
+}
+
+export interface ResumeAgentInput {
+  projectId: string;
+  identityId: string;
+  client: string;
+  model: string | null;
+  branch: string;
+  baseCommit: string | null;
+  agentKeyHash: string;
+  now: number;
+  staleBefore: number;
+}
+
+export interface BeginTurnRepositoryResult {
+  turn: CoordinationTurn;
+  inbox: Message[];
+}
+
+export interface FinishTurnRepositoryResult {
+  turn: CoordinationTurn;
+  readyToRespond: boolean;
+  pendingMessages: Message[];
+  reason: string | null;
 }
 
 export interface CreateTaskInput {
@@ -178,16 +205,36 @@ export class CollaborationRepository {
         );
       }
 
+      const identityId = randomUUID();
+      this.database
+        .prepare(
+          `INSERT INTO agent_identities (
+             id, project_id, name, owner, capabilities_json, identity_key_hash,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          identityId,
+          input.projectId,
+          input.name,
+          input.owner,
+          JSON.stringify(input.capabilities),
+          input.identityKeyHash,
+          input.now,
+          input.now,
+        );
+
       const id = randomUUID();
       this.database
         .prepare(
           `INSERT INTO agents (
-             id, project_id, name, owner, client, model, branch, base_commit,
+             id, identity_id, project_id, name, owner, client, model, branch, base_commit,
              capabilities_json, status, agent_key_hash, last_seen_at, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
         )
         .run(
           id,
+          identityId,
           input.projectId,
           input.name,
           input.owner,
@@ -201,13 +248,160 @@ export class CollaborationRepository {
           input.now,
         );
 
-      this.insertAudit(input.projectId, id, "agent.registered", { branch: input.branch }, input.now);
+      this.insertAudit(
+        input.projectId,
+        id,
+        "agent.registered",
+        { branch: input.branch, identityId },
+        input.now,
+      );
+      return this.getAgent(input.projectId, id);
+    });
+  }
+
+  resumeAgent(input: ResumeAgentInput): Agent {
+    return this.transaction(() => {
+      this.database
+        .prepare(
+          `UPDATE agents
+           SET status = 'offline'
+           WHERE project_id = ? AND status != 'offline' AND last_seen_at < ?`,
+        )
+        .run(input.projectId, input.staleBefore);
+
+      const identity = this.getIdentity(input.projectId, input.identityId);
+      const previousSessions = this.database
+        .prepare("SELECT id FROM agents WHERE project_id = ? AND identity_id = ?")
+        .all(input.projectId, input.identityId) as SqlRow[];
+      const previousSessionIds = previousSessions.map((row) => String(row.id));
+
+      if (previousSessionIds.length > 0) {
+        this.database
+          .prepare(
+            `UPDATE agents SET status = 'offline'
+             WHERE project_id = ? AND identity_id = ? AND status != 'offline'`,
+          )
+          .run(input.projectId, input.identityId);
+      }
+
+      const branchOwner = this.database
+        .prepare(
+          `SELECT id, name, owner FROM agents
+           WHERE project_id = ? AND branch = ? AND status != 'offline'
+           LIMIT 1`,
+        )
+        .get(input.projectId, input.branch) as SqlRow | undefined;
+      if (branchOwner) {
+        throw new DomainError(
+          "branch_in_use",
+          `Branch '${input.branch}' is already registered to ${String(branchOwner.name)} (${String(branchOwner.owner)}).`,
+          { agentId: String(branchOwner.id), branch: input.branch },
+        );
+      }
+
+      const id = randomUUID();
+      this.database
+        .prepare(
+          `INSERT INTO agents (
+             id, identity_id, project_id, name, owner, client, model, branch, base_commit,
+             capabilities_json, status, agent_key_hash, last_seen_at, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+        )
+        .run(
+          id,
+          identity.id,
+          input.projectId,
+          identity.name,
+          identity.owner,
+          input.client,
+          input.model,
+          input.branch,
+          input.baseCommit,
+          JSON.stringify(identity.capabilities),
+          input.agentKeyHash,
+          input.now,
+          input.now,
+        );
+
+      if (previousSessionIds.length > 0) {
+        const placeholders = previousSessionIds.map(() => "?").join(", ");
+        this.database
+          .prepare(
+            `UPDATE coordination_turns
+             SET status = 'superseded', finished_at = ?
+             WHERE agent_id IN (${placeholders}) AND status = 'active'`,
+          )
+          .run(input.now, ...previousSessionIds);
+        this.database
+          .prepare(
+            `UPDATE tasks SET claimed_by = ?, updated_at = ?, version = version + 1
+             WHERE claimed_by IN (${placeholders})
+               AND status NOT IN ('completed', 'cancelled')`,
+          )
+          .run(id, input.now, ...previousSessionIds);
+        this.database
+          .prepare(
+            `UPDATE reservations SET agent_id = ?
+             WHERE agent_id IN (${placeholders}) AND released_at IS NULL`,
+          )
+          .run(id, ...previousSessionIds);
+        this.database
+          .prepare(
+            `UPDATE plans SET agent_id = ?
+             WHERE agent_id IN (${placeholders})
+               AND task_id IN (
+                 SELECT id FROM tasks WHERE status NOT IN ('completed', 'cancelled')
+               )`,
+          )
+          .run(id, ...previousSessionIds);
+        this.database
+          .prepare(
+            `INSERT OR IGNORE INTO message_receipts (
+               message_id, agent_id, read_at, acknowledged_at
+             )
+             SELECT message_id, ?, MAX(read_at), MAX(acknowledged_at)
+             FROM message_receipts
+             WHERE agent_id IN (${placeholders})
+             GROUP BY message_id`,
+          )
+          .run(id, ...previousSessionIds);
+      }
+
+      this.insertAudit(
+        input.projectId,
+        id,
+        "agent.resumed",
+        { identityId: input.identityId, branch: input.branch, previousSessionIds },
+        input.now,
+      );
       return this.getAgent(input.projectId, id);
     });
   }
 
   getAgent(projectId: string, agentId: string): Agent {
     return mapAgent(this.getAgentRow(projectId, agentId));
+  }
+
+  getIdentity(projectId: string, identityId: string): AgentIdentity {
+    const row = this.database
+      .prepare("SELECT * FROM agent_identities WHERE project_id = ? AND id = ?")
+      .get(projectId, identityId) as SqlRow | undefined;
+    if (!row) {
+      throw new DomainError("not_found", `Agent identity '${identityId}' was not found.`);
+    }
+    return mapIdentity(row);
+  }
+
+  getIdentityKeyHash(projectId: string, identityId: string): string {
+    const row = this.database
+      .prepare(
+        "SELECT identity_key_hash FROM agent_identities WHERE project_id = ? AND id = ?",
+      )
+      .get(projectId, identityId) as SqlRow | undefined;
+    if (!row) {
+      throw new DomainError("not_found", `Agent identity '${identityId}' was not found.`);
+    }
+    return String(row.identity_key_hash);
   }
 
   getAgentKeyHash(projectId: string, agentId: string): string {
@@ -230,9 +424,132 @@ export class CollaborationRepository {
   disconnectAgent(projectId: string, agentId: string, now: number): Agent {
     return this.transaction(() => {
       this.releaseReservations(projectId, agentId, null, [], now);
+      this.database
+        .prepare(
+          `UPDATE coordination_turns
+           SET status = 'superseded', finished_at = ?
+           WHERE project_id = ? AND agent_id = ? AND status = 'active'`,
+        )
+        .run(now, projectId, agentId);
       const agent = this.touchAgent(projectId, agentId, "offline", now);
       this.insertAudit(projectId, agentId, "agent.disconnected", {}, now);
       return agent;
+    });
+  }
+
+  beginTurn(
+    projectId: string,
+    agentId: string,
+    now: number,
+    inboxLimit = 200,
+  ): BeginTurnRepositoryResult {
+    return this.transaction(() => {
+      this.getAgentRow(projectId, agentId);
+      this.database
+        .prepare(
+          `UPDATE coordination_turns
+           SET status = 'superseded', finished_at = ?
+           WHERE project_id = ? AND agent_id = ? AND status = 'active'`,
+        )
+        .run(now, projectId, agentId);
+
+      const inbox = this.fetchInbox(projectId, agentId, true, inboxLimit);
+      if (inbox.length > 0) {
+        this.markMessagesRead(
+          projectId,
+          agentId,
+          inbox.map((message) => message.id),
+          now,
+        );
+      }
+
+      const id = randomUUID();
+      const lastMessageRowId = this.getLatestMessageRowId(projectId, agentId);
+      this.database
+        .prepare(
+          `INSERT INTO coordination_turns (
+             id, project_id, agent_id, status, last_message_rowid,
+             started_at, last_inbox_check_at, finished_at
+           ) VALUES (?, ?, ?, 'active', ?, ?, ?, NULL)`,
+        )
+        .run(id, projectId, agentId, lastMessageRowId, now, now);
+      this.insertAudit(projectId, agentId, "turn.started", { turnId: id }, now);
+
+      return {
+        turn: this.getTurn(projectId, agentId, id),
+        inbox: inbox.map((message) => ({
+          ...message,
+          readAt: message.readAt ?? toIso(now),
+        })),
+      };
+    });
+  }
+
+  assertActiveTurn(projectId: string, agentId: string, turnId: string): CoordinationTurn {
+    const turn = this.getTurn(projectId, agentId, turnId);
+    if (turn.status !== "active") {
+      throw new DomainError(
+        "turn_required",
+        `Coordination turn '${turnId}' is '${turn.status}'. Call begin_turn before project work.`,
+      );
+    }
+    return turn;
+  }
+
+  recordTurnInboxCheck(
+    projectId: string,
+    agentId: string,
+    turnId: string,
+    now: number,
+  ): CoordinationTurn {
+    this.assertActiveTurn(projectId, agentId, turnId);
+    const lastMessageRowId = this.getLatestMessageRowId(projectId, agentId);
+    this.database
+      .prepare(
+        `UPDATE coordination_turns
+         SET last_message_rowid = ?, last_inbox_check_at = ?
+         WHERE project_id = ? AND agent_id = ? AND id = ? AND status = 'active'`,
+      )
+      .run(lastMessageRowId, now, projectId, agentId, turnId);
+    return this.getTurn(projectId, agentId, turnId);
+  }
+
+  finishTurn(
+    projectId: string,
+    agentId: string,
+    turnId: string,
+    now: number,
+  ): FinishTurnRepositoryResult {
+    return this.transaction(() => {
+      const turn = this.assertActiveTurn(projectId, agentId, turnId);
+      const pendingMessages = this.getTurnPendingMessages(
+        projectId,
+        agentId,
+        turn.lastMessageRowId,
+      );
+      if (pendingMessages.length > 0) {
+        return {
+          turn,
+          readyToRespond: false,
+          pendingMessages,
+          reason:
+            "New or acknowledgement-required messages are waiting. Fetch the inbox, handle them, and call finish_turn again.",
+        };
+      }
+
+      this.database
+        .prepare(
+          `UPDATE coordination_turns SET status = 'finished', finished_at = ?
+           WHERE project_id = ? AND agent_id = ? AND id = ? AND status = 'active'`,
+        )
+        .run(now, projectId, agentId, turnId);
+      this.insertAudit(projectId, agentId, "turn.finished", { turnId }, now);
+      return {
+        turn: this.getTurn(projectId, agentId, turnId),
+        readyToRespond: true,
+        pendingMessages: [],
+        reason: null,
+      };
     });
   }
 
@@ -685,7 +1002,11 @@ export class CollaborationRepository {
     now: number,
   ): ConflictRecord {
     const conflict = this.getConflict(projectId, conflictId);
-    if (conflict.agentA !== agentId && conflict.agentB !== agentId) {
+    const actingIdentityId = this.getAgent(projectId, agentId).identityId;
+    const participantIdentityIds = [conflict.agentA, conflict.agentB].map(
+      (participantAgentId) => this.getAgent(projectId, participantAgentId).identityId,
+    );
+    if (!participantIdentityIds.includes(actingIdentityId)) {
       throw new DomainError("authorization_failed", "Only a participating agent can resolve this conflict.");
     }
     this.database
@@ -737,6 +1058,9 @@ export class CollaborationRepository {
   getProjectState(projectId: string, now: number): ProjectState {
     this.expireReservations(projectId, now);
     const project = this.getProject(projectId);
+    const identities = this.database
+      .prepare("SELECT * FROM agent_identities WHERE project_id = ? ORDER BY created_at")
+      .all(projectId) as SqlRow[];
     const agents = this.database
       .prepare("SELECT * FROM agents WHERE project_id = ? ORDER BY created_at")
       .all(projectId) as SqlRow[];
@@ -769,6 +1093,7 @@ export class CollaborationRepository {
 
     return {
       project,
+      identities: identities.map(mapIdentity),
       agents: agents.map(mapAgent),
       tasks: tasks.map(mapTask),
       plans: plans.map(mapPlan),
@@ -786,6 +1111,54 @@ export class CollaborationRepository {
       throw new DomainError("not_found", `Agent '${agentId}' was not found.`);
     }
     return row;
+  }
+
+  private getTurn(projectId: string, agentId: string, turnId: string): CoordinationTurn {
+    const row = this.database
+      .prepare(
+        `SELECT * FROM coordination_turns
+         WHERE project_id = ? AND agent_id = ? AND id = ?`,
+      )
+      .get(projectId, agentId, turnId) as SqlRow | undefined;
+    if (!row) {
+      throw new DomainError("turn_required", `Coordination turn '${turnId}' was not found.`);
+    }
+    return mapTurn(row);
+  }
+
+  private getLatestMessageRowId(projectId: string, agentId: string): number {
+    const row = this.database
+      .prepare(
+        `SELECT COALESCE(MAX(m.rowid), 0) AS last_message_rowid
+         FROM messages m
+         JOIN message_receipts mr ON mr.message_id = m.id
+         WHERE m.project_id = ? AND mr.agent_id = ?`,
+      )
+      .get(projectId, agentId) as SqlRow;
+    return Number(row.last_message_rowid);
+  }
+
+  private getTurnPendingMessages(
+    projectId: string,
+    agentId: string,
+    lastMessageRowId: number,
+  ): Message[] {
+    const rows = this.database
+      .prepare(
+        `SELECT m.*, mr.read_at, mr.acknowledged_at
+         FROM messages m
+         JOIN message_receipts mr ON mr.message_id = m.id
+         WHERE m.project_id = ? AND mr.agent_id = ?
+           AND (
+             m.rowid > ?
+             OR mr.read_at IS NULL
+             OR (m.acknowledgement_required = 1 AND mr.acknowledged_at IS NULL)
+           )
+         ORDER BY m.created_at ASC
+         LIMIT 200`,
+      )
+      .all(projectId, agentId, lastMessageRowId) as SqlRow[];
+    return rows.map(mapMessage);
   }
 
   private getPlan(taskId: string): Plan {
@@ -845,23 +1218,43 @@ export class CollaborationRepository {
 
   private resolveRecipients(projectId: string, fromAgent: string, recipients: string[]): string[] {
     const agents = this.database
-      .prepare("SELECT id FROM agents WHERE project_id = ? AND status != 'offline'")
+      .prepare(
+        `SELECT id, identity_id, created_at
+         FROM agents WHERE project_id = ? ORDER BY created_at, rowid`,
+      )
       .all(projectId) as SqlRow[];
-    const validIds = new Set(agents.map((row) => String(row.id)));
+    const byAgentId = new Map(agents.map((row) => [String(row.id), row]));
+    const latestByIdentity = new Map<string, string>();
+    for (const row of agents) {
+      latestByIdentity.set(String(row.identity_id), String(row.id));
+    }
+    const sender = byAgentId.get(fromAgent);
+    if (!sender) {
+      throw new DomainError("validation_error", `Sender agent '${fromAgent}' was not found.`);
+    }
+    const senderIdentityId = String(sender.identity_id);
 
     const resolved = recipients.includes("*")
-      ? [...validIds].filter((agentId) => agentId !== fromAgent)
-      : [...new Set(recipients)];
+      ? [...latestByIdentity.entries()]
+          .filter(([identityId]) => identityId !== senderIdentityId)
+          .map(([, latestAgentId]) => latestAgentId)
+      : [...new Set(recipients)].map((recipientId) => {
+          const directAgent = byAgentId.get(recipientId);
+          const identityId = directAgent ? String(directAgent.identity_id) : recipientId;
+          const latestAgentId = latestByIdentity.get(identityId);
+          if (!latestAgentId) {
+            throw new DomainError(
+              "validation_error",
+              `Recipient '${recipientId}' is not a known agent or persistent identity.`,
+            );
+          }
+          return latestAgentId;
+        });
 
-    for (const recipientId of resolved) {
-      if (!validIds.has(recipientId)) {
-        throw new DomainError("validation_error", `Recipient agent '${recipientId}' is not active.`);
-      }
-    }
     if (resolved.length === 0) {
-      throw new DomainError("validation_error", "A message needs at least one active recipient.");
+      throw new DomainError("validation_error", "A message needs at least one recipient identity.");
     }
-    return resolved;
+    return [...new Set(resolved)];
   }
 
   private assertTaskOwner(
@@ -938,8 +1331,22 @@ export class CollaborationRepository {
         created_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS agent_identities (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        capabilities_json TEXT NOT NULL,
+        identity_key_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS agent_identities_project_idx
+        ON agent_identities(project_id, created_at);
+
       CREATE TABLE IF NOT EXISTS agents (
         id TEXT PRIMARY KEY,
+        identity_id TEXT NOT NULL REFERENCES agent_identities(id),
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         name TEXT NOT NULL,
         owner TEXT NOT NULL,
@@ -1021,6 +1428,19 @@ export class CollaborationRepository {
         PRIMARY KEY (message_id, agent_id)
       );
 
+      CREATE TABLE IF NOT EXISTS coordination_turns (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        status TEXT NOT NULL,
+        last_message_rowid INTEGER NOT NULL,
+        started_at INTEGER NOT NULL,
+        last_inbox_check_at INTEGER NOT NULL,
+        finished_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS coordination_turns_active_idx
+        ON coordination_turns(project_id, agent_id, status, started_at);
+
       CREATE TABLE IF NOT EXISTS progress_updates (
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -1071,6 +1491,27 @@ export class CollaborationRepository {
         "ALTER TABLE tasks ADD COLUMN required_capabilities_json TEXT NOT NULL DEFAULT '[]'",
       );
     }
+
+    const agentColumns = this.database.prepare("PRAGMA table_info(agents)").all() as SqlRow[];
+    if (!agentColumns.some((row) => String(row.name) === "identity_id")) {
+      this.database.exec("ALTER TABLE agents ADD COLUMN identity_id TEXT");
+    }
+
+    this.database.exec(`
+      INSERT OR IGNORE INTO agent_identities (
+        id, project_id, name, owner, capabilities_json, identity_key_hash,
+        created_at, updated_at
+      )
+      SELECT id, project_id, name, owner, capabilities_json, agent_key_hash,
+             created_at, last_seen_at
+      FROM agents
+      WHERE identity_id IS NULL;
+
+      UPDATE agents SET identity_id = id WHERE identity_id IS NULL;
+
+      CREATE INDEX IF NOT EXISTS agents_project_identity_idx
+        ON agents(project_id, identity_id, created_at);
+    `);
   }
 }
 
@@ -1083,9 +1524,22 @@ function mapProject(row: SqlRow): Project {
   };
 }
 
+function mapIdentity(row: SqlRow): AgentIdentity {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    name: String(row.name),
+    owner: String(row.owner),
+    capabilities: parseJsonArray(row.capabilities_json),
+    createdAt: toIso(Number(row.created_at)),
+    updatedAt: toIso(Number(row.updated_at)),
+  };
+}
+
 function mapAgent(row: SqlRow): Agent {
   return {
     id: String(row.id),
+    identityId: String(row.identity_id),
     projectId: String(row.project_id),
     name: String(row.name),
     owner: String(row.owner),
@@ -1097,6 +1551,19 @@ function mapAgent(row: SqlRow): Agent {
     status: String(row.status) as AgentStatus,
     lastSeenAt: toIso(Number(row.last_seen_at)),
     createdAt: toIso(Number(row.created_at)),
+  };
+}
+
+function mapTurn(row: SqlRow): CoordinationTurn {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    agentId: String(row.agent_id),
+    status: String(row.status) as CoordinationTurn["status"],
+    lastMessageRowId: Number(row.last_message_rowid),
+    startedAt: toIso(Number(row.started_at)),
+    lastInboxCheckAt: toIso(Number(row.last_inbox_check_at)),
+    finishedAt: nullableNumberToIso(row.finished_at),
   };
 }
 

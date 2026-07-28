@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node scripts/agent-collab-hook.mjs start",
+            "timeout": 30,
+            "statusMessage": "Checking the shared-agent inbox"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node scripts/agent-collab-hook.mjs stop",
+            "timeout": 30,
+            "statusMessage": "Checking for new agent messages"
+          }
+        ]
+      }
+    ]
+  }
+}
