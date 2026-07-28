@@ -43,6 +43,7 @@ test("installs both clients without overwriting unrelated project configuration"
   assert.match(await readFile(join(root, ".codex", "config.toml"), "utf8"), /mcp_servers\.agent-collab/);
   assert.match(await readFile(join(root, "AGENTS.md"), "utf8"), /Existing project rules/);
   assert.match(await readFile(join(root, "AGENTS.md"), "utf8"), /begin_turn/);
+  assert.match(await readFile(join(root, "AGENTS.md"), "utf8"), /get_ace_workspace/);
   assert.equal(await readFile(join(root, "CLAUDE.md"), "utf8"), "@AGENTS.md\n");
   assert.match(await readFile(join(root, ".gitignore"), "utf8"), /\.agent-collab\//);
 });

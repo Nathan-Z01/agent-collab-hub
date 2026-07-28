@@ -109,6 +109,19 @@ async function startTurn(connection, config, configPath, runtimePath, hookSessio
 
   const credentials = sessionCredentials(currentConfig);
   const started = await callTool(connection, "begin_turn", credentials);
+  let aceAssignments = [];
+  try {
+    const ace = await callTool(connection, "get_ace_assignments", {
+      ...credentials,
+      limit: 20,
+    });
+    aceAssignments = Array.isArray(ace.assignments) ? ace.assignments : [];
+  } catch (error) {
+    if (!isMissingAceTool(error)) {
+      throw error;
+    }
+    // Older hubs do not expose ACE. Inbox coordination still works normally.
+  }
   await mkdir(dirname(runtimePath), { recursive: true });
   await writeFile(
     runtimePath,
@@ -127,6 +140,22 @@ async function startTurn(connection, config, configPath, runtimePath, hookSessio
   const inboxSummary = started.inbox.length === 0
     ? "No unread messages were waiting."
     : `Waiting messages:\n${started.inbox.map(formatMessage).join("\n")}`;
+  const aceSummary = aceAssignments.length === 0
+    ? "No compatible ACE prompts are queued for this agent."
+    : [
+        "ACE assignments (active runs are listed before queued prompts):",
+        ...aceAssignments.slice(0, 10).map((assignment) =>
+          `- session ${assignment.session.id} (${assignment.session.title}, ${assignment.session.branch}) ` +
+          `run ${assignment.run.id} [${assignment.run.status}/${assignment.run.intent}]` +
+          `${assignment.run.cancellationRequestedAt ? " [STOP REQUESTED]" : ""}: ` +
+          summarizeText(assignment.run.prompt, 320)
+        ),
+        ...(aceAssignments.length > 10
+          ? [`- ${aceAssignments.length - 10} more queued prompt(s); use get_ace_assignments to list them.`]
+          : []),
+        "Before implementing one, open it with get_ace_workspace and atomically claim it with claim_ace_run. Claiming an active run owned by this persistent identity safely resumes it in the new conversation.",
+      ].join("\n");
+  const stateSummary = summarizeSharedState(started.state);
   process.stdout.write(
     [
       "Agent Collab start-of-turn gate passed.",
@@ -135,6 +164,8 @@ async function startTurn(connection, config, configPath, runtimePath, hookSessio
         turnId: started.turn.id,
       })}`,
       inboxSummary,
+      stateSummary,
+      aceSummary,
       "Handle relevant messages before editing. Include turnId in every project-changing MCP tool call. The Stop hook will run finish_turn before allowing the response to end.",
     ].join("\n"),
   );
@@ -151,9 +182,18 @@ async function stopTurn(connection, config, runtimePath) {
     throw error;
   }
 
+  const credentials = sessionCredentials(config);
+  if (runtime.projectId !== credentials.projectId || runtime.agentId !== credentials.agentId) {
+    // A newer conversation resumed this persistent identity and invalidated the
+    // temporary agent session that owned this runtime file. Its old turn is
+    // superseded, so it must not authenticate with the replacement session.
+    await unlink(runtimePath).catch(() => undefined);
+    return;
+  }
+
   try {
     const result = await callTool(connection, "finish_turn", {
-      ...sessionCredentials(config),
+      ...credentials,
       turnId: requiredText(runtime, "turnId"),
     });
     if (result.readyToRespond) {
@@ -211,7 +251,9 @@ async function callTool(connection, name, args) {
   }
   const rpcResponse = parseRpcResponse(responseText, httpResponse.headers.get("content-type"));
   if (rpcResponse.error) {
-    throw new Error(rpcResponse.error.message ?? `${name} failed`);
+    const error = new Error(rpcResponse.error.message ?? `${name} failed`);
+    error.rpcCode = rpcResponse.error.code;
+    throw error;
   }
   const response = rpcResponse.result ?? {};
   const text = response.content?.find((item) => item.type === "text")?.text ?? "{}";
@@ -237,6 +279,44 @@ function parseRpcResponse(body, contentType) {
     throw new Error("The MCP server returned no JSON-RPC response event.");
   }
   return response;
+}
+
+function isMissingAceTool(error) {
+  const code = error && typeof error === "object" ? error.payload?.error?.code : undefined;
+  const message = errorMessage(error).toLowerCase();
+  return (
+    code === "not_found" ||
+    error?.rpcCode === -32601 ||
+    ((message.includes("unknown tool") || message.includes("tool not found")) &&
+      message.includes("get_ace_assignments"))
+  );
+}
+
+function summarizeSharedState(state) {
+  if (!state || typeof state !== "object") {
+    return "Shared state summary was unavailable.";
+  }
+  const agents = Array.isArray(state.agents) ? state.agents : [];
+  const tasks = Array.isArray(state.tasks) ? state.tasks : [];
+  const reservations = Array.isArray(state.reservations) ? state.reservations : [];
+  const conflicts = Array.isArray(state.openConflicts) ? state.openConflicts : [];
+  const activeTasks = tasks.filter((task) => !["completed", "cancelled"].includes(task.status));
+  return [
+    `Shared state: ${agents.filter((agent) => agent.status !== "offline").length} connected agent(s), ` +
+      `${activeTasks.length} open task(s), ${reservations.length} live reservation(s), ` +
+      `${conflicts.length} open conflict(s).`,
+    ...activeTasks.slice(0, 8).map((task) =>
+      `- task ${task.id} [${task.status}]: ${summarizeText(task.title, 120)}`
+    ),
+    ...(activeTasks.length > 8 ? [`- ${activeTasks.length - 8} more open task(s).`] : []),
+  ].join("\n");
+}
+
+function summarizeText(value, maximumLength) {
+  const normalized = String(value ?? "").replace(/\s+/g, " ").trim();
+  return normalized.length <= maximumLength
+    ? normalized
+    : `${normalized.slice(0, maximumLength - 1)}…`;
 }
 
 function sessionCredentials(config) {

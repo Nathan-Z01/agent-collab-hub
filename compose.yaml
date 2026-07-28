@@ -1,7 +1,7 @@
 services:
   agent-collab-hub:
     build: .
-    image: ghcr.io/nathan-z01/agent-collab-mcp:latest
+    image: ghcr.io/nathan-z01/agent-collab-hub:latest
     restart: unless-stopped
     ports:
       - "${COLLAB_PORT:-8787}:8787"
@@ -11,6 +11,12 @@ services:
       COLLAB_DB_PATH: /data/agent-collab.sqlite
       COLLAB_MCP_TOKEN: ${COLLAB_MCP_TOKEN:?Set a secret with at least 24 characters}
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      ACE_SANDBOX_API_URL: ${ACE_SANDBOX_API_URL:-}
+      ACE_SANDBOX_TOKEN: ${ACE_SANDBOX_TOKEN:-}
+      ACE_SANDBOX_PROVIDER_NAME: ${ACE_SANDBOX_PROVIDER_NAME:-http-sandbox}
+      ACE_SANDBOX_ISOLATION: ${ACE_SANDBOX_ISOLATION:-unknown}
+      ACE_SANDBOX_REQUEST_TIMEOUT_MS: ${ACE_SANDBOX_REQUEST_TIMEOUT_MS:-30000}
     volumes:
       - agent-collab-data:/data
 

@@ -50,17 +50,19 @@ describe("CollaborationService", () => {
   afterEach(() => repository.close());
 
   test("rejects default and already-active branches", () => {
-    assert.throws(
-      () =>
-        service.registerAgent({
-          projectId,
-          name: "unsafe-agent",
-          owner: "Carol",
-          client: "Cursor",
-          branch: "main",
-        }),
-      (error: unknown) => error instanceof DomainError && error.code === "validation_error",
-    );
+    for (const branch of ["main", "Main", "MASTER", "unsafe[ref"]) {
+      assert.throws(
+        () =>
+          service.registerAgent({
+            projectId,
+            name: "unsafe-agent",
+            owner: "Carol",
+            client: "Cursor",
+            branch,
+          }),
+        (error: unknown) => error instanceof DomainError && error.code === "validation_error",
+      );
+    }
 
     assert.throws(
       () =>

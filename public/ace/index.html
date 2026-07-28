@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="ACE is the multiplayer workspace for people, Codex, Claude, and other coding agents."
+    />
+    <title>ACE · Agent Collaboration Environment</title>
+    <link rel="stylesheet" href="/ace/styles.css" />
+    <script src="/ace/app.js" defer></script>
+  </head>
+  <body>
+    <div class="ambient ambient-one"></div>
+    <div class="ambient ambient-two"></div>
+
+    <div id="login-screen" class="login-screen" hidden>
+      <form id="login-form" class="login-card">
+        <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+        <p class="eyebrow">Agent Collaboration Environment</p>
+        <h1>Build together,<br />before the code hardens.</h1>
+        <p class="lede">
+          One shared room for your team, your plan, and the coding agents doing the work.
+        </p>
+        <label>
+          Your name
+          <input id="login-name" name="name" autocomplete="name" required maxlength="120" />
+        </label>
+        <label>
+          Project ID
+          <input id="login-project" name="project" autocomplete="off" required />
+        </label>
+        <label>
+          Server token <span class="optional">only needed on shared servers</span>
+          <input id="login-token" name="token" type="password" autocomplete="current-password" />
+        </label>
+        <button class="primary large" type="submit">Enter workspace <span>→</span></button>
+        <p class="privacy-note">The server token is exchanged for a protected browser session and is not saved.</p>
+      </form>
+    </div>
+
+    <div id="app" class="app-shell" hidden>
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark small" aria-hidden="true"><span></span><span></span><span></span></div>
+          <div><strong>ACE</strong><span>Agent Collaboration Environment</span></div>
+        </div>
+        <div class="project-context">
+          <span class="live-dot"></span>
+          <span id="project-label">Shared project</span>
+          <code id="project-short-id"></code>
+        </div>
+        <div class="top-actions">
+          <button id="refresh-button" class="icon-button" type="button" title="Refresh workspace">↻</button>
+          <button id="identity-button" class="identity-pill" type="button">
+            <span id="identity-avatar">N</span><span id="identity-name">Teammate</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace-grid">
+        <aside class="session-rail">
+          <div class="panel-heading">
+            <div><p class="eyebrow">Shared rooms</p><h2>Sessions</h2></div>
+            <button id="new-session-button" class="add-button" type="button" aria-label="Create session">+</button>
+          </div>
+          <div id="session-list" class="session-list"></div>
+          <div class="rail-footer">
+            <div id="sandbox-provider" class="provider-chip"><span></span> Sandbox unavailable</div>
+            <button id="logout-button" class="text-button" type="button">Switch project</button>
+          </div>
+        </aside>
+
+        <main class="main-workspace">
+          <section id="empty-state" class="empty-state">
+            <div class="orbital" aria-hidden="true"><i></i><i></i><i></i><span>+</span></div>
+            <p class="eyebrow">Multiplayer by default</p>
+            <h2>Open a session, or start the next one.</h2>
+            <p>Plans, prompts, terminal output, and decisions stay visible to everyone in the room.</p>
+            <button id="empty-new-session" class="primary" type="button">Create a session</button>
+          </section>
+
+          <section id="session-workspace" hidden>
+            <div class="session-header">
+              <div>
+                <div class="session-meta"><span id="session-status" class="status-chip"></span><code id="session-branch"></code></div>
+                <h1 id="session-title"></h1>
+                <p id="session-summary"></p>
+              </div>
+              <div id="participant-stack" class="participant-stack" aria-label="People in this session"></div>
+            </div>
+
+            <nav class="workspace-tabs" aria-label="Workspace views">
+              <button class="tab active" data-tab="conversation" type="button">Conversation</button>
+              <button class="tab" data-tab="plan" type="button">Shared plan <span id="plan-version-badge"></span></button>
+              <button class="tab" data-tab="activity" type="button">Activity</button>
+            </nav>
+
+            <div id="conversation-panel" class="tab-panel">
+              <div id="event-feed" class="event-feed" role="log" aria-live="polite" aria-relevant="additions" aria-atomic="false"></div>
+              <div class="composer-wrap">
+                <form id="chat-form" class="chat-composer">
+                  <textarea id="chat-input" rows="2" maxlength="20000" placeholder="Share context with everyone in this room…" required></textarea>
+                  <div class="composer-actions">
+                    <span>Team note</span>
+                    <button type="submit" class="send-button" aria-label="Send message">↑</button>
+                  </div>
+                </form>
+                <form id="prompt-form" class="agent-composer">
+                  <div class="agent-label"><span class="spark">✦</span><strong>Prompt an agent</strong><span id="run-queue-status">serialized safely in this session</span><button id="cancel-run-button" class="inline-action" type="button" hidden>Cancel active run</button></div>
+                  <textarea id="prompt-input" rows="2" maxlength="50000" placeholder="Ask Codex or Claude to plan, implement, or review…" required></textarea>
+                  <div class="prompt-actions">
+                    <select id="prompt-intent" aria-label="Prompt intent">
+                      <option value="plan">Plan</option>
+                      <option value="implement">Implement</option>
+                      <option value="review">Review</option>
+                    </select>
+                    <select id="prompt-client" aria-label="Coding agent">
+                      <option value="">Any connected agent</option>
+                      <option value="Codex">Codex</option>
+                      <option value="Claude Code">Claude Code</option>
+                    </select>
+                    <button type="submit" class="primary compact">Add to queue <span>→</span></button>
+                  </div>
+                </form>
+              </div>
+            </div>
+
+            <div id="plan-panel" class="tab-panel" hidden>
+              <div class="plan-toolbar">
+                <div>
+                  <p class="eyebrow">Versioned markdown</p>
+                  <h3>Implementation plan</h3>
+                </div>
+                <div class="plan-actions">
+                  <span id="plan-state" class="status-chip"></span>
+                  <button id="save-plan-button" class="secondary" type="button">Save version</button>
+                  <button id="approve-plan-button" class="primary compact" type="button">Approve for implementation</button>
+                </div>
+              </div>
+              <textarea id="plan-editor" class="plan-editor" spellcheck="true" placeholder="# Outcome&#10;&#10;## Steps&#10;&#10;- [ ] …&#10;&#10;## Contracts and boundaries&#10;&#10;- …"></textarea>
+              <div id="plan-conflict" class="plan-conflict" hidden>
+                <span>A teammate saved a newer version. Your draft is still here—copy it, then load the shared version to merge.</span>
+                <button id="copy-plan-draft" class="inline-action" type="button">Copy my draft</button>
+                <button id="load-shared-plan" class="inline-action" type="button">Load shared version</button>
+              </div>
+              <div id="plan-collaborators" class="plan-collaborators"></div>
+            </div>
+
+            <div id="activity-panel" class="tab-panel" hidden>
+              <div id="activity-timeline" class="activity-timeline"></div>
+            </div>
+          </section>
+        </main>
+
+        <aside class="context-panel">
+          <section class="pulse-card">
+            <div class="panel-heading compact-heading">
+              <div><p class="eyebrow">Across the repository</p><h2>Team Pulse</h2></div>
+              <span id="pulse-updated" class="muted"></span>
+            </div>
+            <div id="pulse-stats" class="pulse-stats"></div>
+            <div id="pulse-alerts" class="pulse-alerts"></div>
+            <div id="pulse-activity" class="pulse-activity"></div>
+          </section>
+
+          <section id="execution-card" class="execution-card" hidden>
+            <div class="execution-tabs">
+              <button class="active" data-execution-tab="terminal" type="button">Terminal</button>
+              <button data-execution-tab="preview" type="button">Preview</button>
+            </div>
+            <div id="terminal-view" class="execution-view">
+              <div id="terminal-output" class="terminal-output"><span class="terminal-muted">Sandbox output will appear here.</span></div>
+              <form id="command-form" class="command-line">
+                <span>$</span><input id="command-input" autocomplete="off" placeholder="bun dev" />
+                <button type="submit" aria-label="Run command">↵</button>
+              </form>
+              <div class="sandbox-actions"><button id="provision-button" class="secondary full" type="button">Provision cloud sandbox</button><button id="stop-sandbox-button" class="secondary full" type="button" hidden>Stop sandbox</button></div>
+            </div>
+            <div id="preview-view" class="execution-view preview-view" hidden>
+              <div id="preview-placeholder" class="preview-placeholder"><span>◇</span><p>A live preview appears when the sandbox exposes a URL.</p></div>
+              <iframe id="preview-frame" title="ACE live preview" sandbox="allow-forms allow-modals allow-popups allow-scripts" referrerpolicy="no-referrer" hidden></iframe>
+            </div>
+          </section>
+        </aside>
+      </div>
+    </div>
+
+    <dialog id="new-session-dialog" class="dialog">
+      <form id="new-session-form" method="dialog">
+        <button class="dialog-close" value="cancel" aria-label="Close">×</button>
+        <p class="eyebrow">A branch-backed shared room</p>
+        <h2>Start an ACE session</h2>
+        <label>What are you building?<input id="new-session-title" required maxlength="200" placeholder="Checkout redesign" /></label>
+        <label>Shared context<textarea id="new-session-summary" rows="3" maxlength="5000" placeholder="The outcome, constraints, or decisions everyone should know…"></textarea></label>
+        <label>Agent worktree<select id="new-session-agent"><option value="">Cloud-only / connect an agent later</option></select></label>
+        <label>Dedicated branch <span class="optional">generated if blank</span><input id="new-session-branch" maxlength="240" placeholder="ace/checkout-redesign" /></label>
+        <div class="dialog-actions"><button value="cancel" class="text-button">Cancel</button><button id="create-session-submit" value="default" class="primary">Create session <span>→</span></button></div>
+      </form>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>
