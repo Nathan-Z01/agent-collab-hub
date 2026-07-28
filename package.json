@@ -6,11 +6,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Nathan-Z01/agent-collab-mcp.git"
+    "url": "git+https://github.com/Nathan-Z01/agent-collab-hub.git"
   },
-  "homepage": "https://github.com/Nathan-Z01/agent-collab-mcp#readme",
+  "homepage": "https://github.com/Nathan-Z01/agent-collab-hub#readme",
   "bugs": {
-    "url": "https://github.com/Nathan-Z01/agent-collab-mcp/issues"
+    "url": "https://github.com/Nathan-Z01/agent-collab-hub/issues"
   },
   "keywords": [
     "mcp",

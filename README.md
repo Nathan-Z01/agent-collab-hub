@@ -75,7 +75,7 @@ Requirements:
 Until the npm package is published, replace `npx agent-collab-hub` below with:
 
 ```bash
-npx --yes --package github:Nathan-Z01/agent-collab-mcp agent-collab-hub
+npx --yes --package github:Nathan-Z01/agent-collab-hub agent-collab-hub
 ```
 
 ### 1. Run one shared hub
@@ -227,7 +227,7 @@ docker run -d \
   -p 8787:8787 \
   -e COLLAB_MCP_TOKEN="a-long-random-secret-at-least-24-characters" \
   -v agent-collab-data:/data \
-  ghcr.io/nathan-z01/agent-collab-mcp:latest
+  ghcr.io/nathan-z01/agent-collab-hub:latest
 ```
 
 Or clone the repository and use `COLLAB_MCP_TOKEN=... docker compose up -d`. The Compose file passes through the optional `ACE_SANDBOX_*` settings and `TRUST_PROXY`.

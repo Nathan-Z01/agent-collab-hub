@@ -1,7 +1,7 @@
 services:
   agent-collab-hub:
     build: .
-    image: ghcr.io/nathan-z01/agent-collab-mcp:latest
+    image: ghcr.io/nathan-z01/agent-collab-hub:latest
     restart: unless-stopped
     ports:
       - "${COLLAB_PORT:-8787}:8787"
