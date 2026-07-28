@@ -21,7 +21,7 @@ ACE session = shared conversation + dedicated branch + ordered agent queue + opt
 
 Inside one ACE session, people can collaborate concurrently while write-capable agent runs and sandbox terminal operations execute one at a time. Across different sessions, Codex and Claude can run in parallel on isolated branches; a configured broker can also give each session a separate sandbox. See the [complete ACE architecture and concurrency chart](docs/ace-architecture.md).
 
-The public install package is named `agent-collab-hub`. The npm name `agent-collab-mcp` belongs to an unrelated package.
+The public install package is named `agent-collab-hub`.
 
 ## How everything connects
 
