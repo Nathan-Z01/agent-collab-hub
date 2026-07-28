@@ -1,9 +1,11 @@
 node_modules/
 dist/
 .data/
+.agent-collab/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+*.sqlite.token
 .env
 .DS_Store
 coverage/

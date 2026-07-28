@@ -5,6 +5,7 @@ export type DomainErrorCode =
   | "conflict"
   | "invalid_state"
   | "not_found"
+  | "turn_required"
   | "validation_error";
 
 export class DomainError extends Error {

@@ -13,6 +13,7 @@ describe("CollaborationService", () => {
   let projectId: string;
   let alice: RegisteredAgent;
   let bob: RegisteredAgent;
+  let turnIds: Map<string, string>;
 
   beforeEach(() => {
     clock = Date.parse("2026-07-27T12:00:00.000Z");
@@ -40,6 +41,10 @@ describe("CollaborationService", () => {
       baseCommit: "abc123",
       capabilities: ["Backend", "Review"],
     });
+    turnIds = new Map([
+      [alice.id, service.beginTurn(sessionCredentials(alice)).turn.id],
+      [bob.id, service.beginTurn(sessionCredentials(bob)).turn.id],
+    ]);
   });
 
   afterEach(() => repository.close());
@@ -80,6 +85,105 @@ describe("CollaborationService", () => {
       () => service.claimTask(credentials(bob), task.id),
       (error: unknown) => error instanceof DomainError && error.code === "conflict",
     );
+  });
+
+  test("requires a begin-turn gate before project-changing operations", () => {
+    assert.throws(
+      () => service.createTask(sessionCredentials(alice), "Unsafe work", "Skipped inbox gate"),
+      (error: unknown) => error instanceof DomainError && error.code === "turn_required",
+    );
+  });
+
+  test("blocks the end of a turn until new critical messages are read and acknowledged", () => {
+    const message = service.sendMessage(
+      credentials(bob),
+      [alice.id],
+      "task:turn-gate",
+      "contract",
+      "The response contract changed.",
+      {},
+      true,
+    );
+
+    const blocked = service.finishTurn(credentials(alice));
+    assert.equal(blocked.readyToRespond, false);
+    assert.equal(blocked.pendingMessages[0]?.id, message.id);
+
+    service.fetchInbox(credentials(alice), true, true);
+    assert.equal(service.finishTurn(credentials(alice)).readyToRespond, false);
+
+    service.acknowledgeMessage(credentials(alice), message.id);
+    assert.equal(service.finishTurn(credentials(alice)).readyToRespond, true);
+
+    assert.throws(
+      () => service.createTask(credentials(alice), "Late mutation", "The turn already ended"),
+      (error: unknown) => error instanceof DomainError && error.code === "turn_required",
+    );
+  });
+
+  test("carries inbox, task ownership, and reservations into a reconnected session", () => {
+    const task = claimedTask(bob, "Reconnect safely");
+    service.reserveResources({
+      ...credentials(bob),
+      taskId: task.id,
+      resources: ["path:src/reconnect/**"],
+      ttlSeconds: 600,
+    });
+    const message = service.sendMessage(
+      credentials(alice),
+      [bob.identityId],
+      "task:reconnect",
+      "handoff",
+      "Continue this work after reconnecting.",
+    );
+
+    const resumed = service.resumeAgent({
+      projectId,
+      identityId: bob.identityId,
+      identityKey: bob.identityKey,
+      client: "Claude Code",
+      branch: bob.branch,
+      baseCommit: bob.baseCommit ?? undefined,
+    });
+    const resumedTurn = service.beginTurn(sessionCredentials(resumed));
+    turnIds.set(resumed.id, resumedTurn.turn.id);
+
+    assert.equal(resumed.identityId, bob.identityId);
+    assert.notEqual(resumed.id, bob.id);
+    assert.ok(resumedTurn.inbox.some((candidate) => candidate.id === message.id));
+    assert.equal(
+      resumedTurn.state.tasks.find((candidate) => candidate.id === task.id)?.claimedBy,
+      resumed.id,
+    );
+    assert.equal(
+      resumedTurn.state.reservations.find((reservation) => reservation.taskId === task.id)?.agentId,
+      resumed.id,
+    );
+    assert.throws(
+      () => service.heartbeat(sessionCredentials(bob)),
+      (error: unknown) => error instanceof DomainError && error.code === "authentication_failed",
+    );
+  });
+
+  test("delivers messages sent while a persistent identity is offline", () => {
+    service.disconnectAgent(sessionCredentials(bob));
+    const message = service.sendMessage(
+      credentials(alice),
+      [bob.identityId],
+      "identity:offline-inbox",
+      "handoff",
+      "This should wait for the next Claude session.",
+    );
+
+    const resumed = service.resumeAgent({
+      projectId,
+      identityId: bob.identityId,
+      identityKey: bob.identityKey,
+      client: "Claude Code",
+      branch: bob.branch,
+    });
+    const started = service.beginTurn(sessionCredentials(resumed));
+    assert.ok(started.inbox.some((candidate) => candidate.id === message.id));
   });
 
   test("recommends the agent whose strengths best match the task", () => {
@@ -243,9 +347,15 @@ describe("CollaborationService", () => {
     const task = service.createTask(credentials(agent), title, `${title} description`);
     return service.claimTask(credentials(agent), task.id);
   }
+
+  function credentials(agent: RegisteredAgent) {
+    const turnId = turnIds.get(agent.id);
+    assert.ok(turnId, `No active coordination turn for ${agent.name}`);
+    return { ...sessionCredentials(agent), turnId };
+  }
 });
 
-function credentials(agent: RegisteredAgent) {
+function sessionCredentials(agent: RegisteredAgent) {
   return {
     projectId: agent.projectId,
     agentId: agent.id,

@@ -16,7 +16,7 @@ const service = new CollaborationService(repository);
 const app = createMcpExpressApp({ host: config.host });
 
 app.get("/health", (_request: Request, response: Response) => {
-  response.json({ data: { status: "ok", service: "agent-collab-mcp", version: "0.1.0" } });
+  response.json({ data: { status: "ok", service: "agent-collab-mcp", version: "0.2.0" } });
 });
 
 app.get("/", (_request: Request, response: Response) => {

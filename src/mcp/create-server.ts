@@ -10,6 +10,11 @@ const credentialsSchema = {
   agentKey: z.string().min(20).describe("Secret key returned once by register_agent."),
 };
 
+const turnCredentialsSchema = {
+  ...credentialsSchema,
+  turnId: z.string().uuid().describe("Active coordination turn returned by begin_turn."),
+};
+
 const messageKinds = [
   "plan",
   "progress",
@@ -25,7 +30,7 @@ const messageKinds = [
 export function createMcpServer(service: CollaborationService): McpServer {
   const server = new McpServer({
     name: "agent-collab-mcp",
-    version: "0.1.0",
+    version: "0.2.0",
   });
 
   server.registerTool(
@@ -47,7 +52,7 @@ export function createMcpServer(service: CollaborationService): McpServer {
     {
       title: "Register agent session",
       description:
-        "Register before doing any project work. A unique non-main branch is mandatory. The returned agentKey is shown once and is required for later calls.",
+        "Create a persistent identity and its first temporary session. Save identityId and identityKey for reconnects; agentId and agentKey authenticate only this session.",
       inputSchema: {
         projectId: z.string().uuid(),
         name: z.string().min(1).max(80),
@@ -60,6 +65,47 @@ export function createMcpServer(service: CollaborationService): McpServer {
       },
     },
     withResult((input) => service.registerAgent(input)),
+  );
+
+  server.registerTool(
+    "resume_agent",
+    {
+      title: "Resume persistent agent identity",
+      description:
+        "Create a fresh temporary session for an existing identity. Pending inbox receipts, active tasks, plans, and live reservations transfer to the new session.",
+      inputSchema: {
+        projectId: z.string().uuid(),
+        identityId: z.string().uuid(),
+        identityKey: z.string().min(20),
+        client: z.string().min(1).max(120),
+        model: z.string().max(120).optional(),
+        branch: z.string().min(1).max(240),
+        baseCommit: z.string().max(80).optional(),
+      },
+    },
+    withResult((input) => service.resumeAgent(input)),
+  );
+
+  server.registerTool(
+    "begin_turn",
+    {
+      title: "Begin prompt coordination turn",
+      description:
+        "Call first on every user prompt. It atomically reads and marks the pending inbox, returns shared project state, and issues the turnId required by project-changing tools.",
+      inputSchema: credentialsSchema,
+    },
+    withResult((input) => service.beginTurn(input)),
+  );
+
+  server.registerTool(
+    "finish_turn",
+    {
+      title: "Finish prompt coordination turn",
+      description:
+        "Call immediately before responding to the human. The turn cannot finish while new unread or acknowledgement-required messages are waiting.",
+      inputSchema: turnCredentialsSchema,
+    },
+    withResult((input) => service.finishTurn(input)),
   );
 
   server.registerTool(
@@ -89,7 +135,7 @@ export function createMcpServer(service: CollaborationService): McpServer {
       title: "Create shared task",
       description: "Create a task in the shared queue. Creating does not claim it.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         title: z.string().min(1).max(200),
         description: z.string().min(1).max(5000),
         baseCommit: z.string().max(80).optional(),
@@ -100,13 +146,14 @@ export function createMcpServer(service: CollaborationService): McpServer {
       projectId,
       agentId,
       agentKey,
+      turnId,
       title,
       description,
       baseCommit,
       requiredCapabilities,
     }) =>
       service.createTask(
-        { projectId, agentId, agentKey },
+        { projectId, agentId, agentKey, turnId },
         title,
         description,
         baseCommit,
@@ -122,12 +169,12 @@ export function createMcpServer(service: CollaborationService): McpServer {
       description:
         "Rank connected agents for a task using their advertised capabilities and active workload. This is advisory; claim_task remains the atomic assignment decision.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         taskId: z.string().uuid(),
       },
     },
-    withResult(({ projectId, agentId, agentKey, taskId }) =>
-      service.recommendAgents({ projectId, agentId, agentKey }, taskId),
+    withResult(({ projectId, agentId, agentKey, turnId, taskId }) =>
+      service.recommendAgents({ projectId, agentId, agentKey, turnId }, taskId),
     ),
   );
 
@@ -138,12 +185,12 @@ export function createMcpServer(service: CollaborationService): McpServer {
       description:
         "Claim one task before planning or editing. Exactly one agent can win a claim; a competing claim is rejected.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         taskId: z.string().uuid(),
       },
     },
-    withResult(({ projectId, agentId, agentKey, taskId }) =>
-      service.claimTask({ projectId, agentId, agentKey }, taskId),
+    withResult(({ projectId, agentId, agentKey, turnId, taskId }) =>
+      service.claimTask({ projectId, agentId, agentKey, turnId }, taskId),
     ),
   );
 
@@ -154,16 +201,16 @@ export function createMcpServer(service: CollaborationService): McpServer {
       description:
         "Publish the approach, affected resources, and contracts before editing. Resources use path:, component:, api:, or db: prefixes.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         taskId: z.string().uuid(),
         summary: z.string().min(1).max(5000),
         resources: z.array(z.string().min(1).max(500)).min(1).max(100),
         contracts: z.array(z.string().min(1).max(1000)).max(50).default([]),
       },
     },
-    withResult(({ projectId, agentId, agentKey, taskId, summary, resources, contracts }) =>
+    withResult(({ projectId, agentId, agentKey, turnId, taskId, summary, resources, contracts }) =>
       service.publishPlan(
-        { projectId, agentId, agentKey },
+        { projectId, agentId, agentKey, turnId },
         taskId,
         summary,
         resources,
@@ -179,7 +226,7 @@ export function createMcpServer(service: CollaborationService): McpServer {
       description:
         "Acquire all requested edit-surface leases atomically. If any exclusive overlap exists, nothing is granted and a conflict record/message is created.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         taskId: z.string().uuid().optional(),
         resources: z.array(z.string().min(1).max(500)).min(1).max(100),
         exclusive: z.boolean().default(true),
@@ -196,13 +243,13 @@ export function createMcpServer(service: CollaborationService): McpServer {
       description:
         "Release this agent's reservations. Omit resources to release all matching reservations, optionally scoped to one task.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         taskId: z.string().uuid().optional(),
         resources: z.array(z.string().min(1).max(500)).max(100).default([]),
       },
     },
-    withResult(({ projectId, agentId, agentKey, taskId, resources }) => ({
-      released: service.releaseResources({ projectId, agentId, agentKey }, taskId, resources),
+    withResult(({ projectId, agentId, agentKey, turnId, taskId, resources }) => ({
+      released: service.releaseResources({ projectId, agentId, agentKey, turnId }, taskId, resources),
     })),
   );
 
@@ -213,7 +260,7 @@ export function createMcpServer(service: CollaborationService): McpServer {
       description:
         "Send a typed, persistent message. Use recipient '*' to broadcast or pass agent IDs. Thread by task or conflict ID.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         recipients: z.array(z.string().min(1)).min(1).max(50),
         threadId: z.string().min(1).max(240),
         kind: z.enum(messageKinds),
@@ -227,6 +274,7 @@ export function createMcpServer(service: CollaborationService): McpServer {
         projectId,
         agentId,
         agentKey,
+        turnId,
         recipients,
         threadId,
         kind,
@@ -235,7 +283,7 @@ export function createMcpServer(service: CollaborationService): McpServer {
         acknowledgementRequired,
       }) =>
         service.sendMessage(
-          { projectId, agentId, agentKey },
+          { projectId, agentId, agentKey, turnId },
           recipients,
           threadId,
           kind,
@@ -253,14 +301,15 @@ export function createMcpServer(service: CollaborationService): McpServer {
       description: "Fetch persistent direct and broadcast messages for this agent.",
       inputSchema: {
         ...credentialsSchema,
+        turnId: z.string().uuid().optional(),
         unreadOnly: z.boolean().default(false),
         markRead: z.boolean().default(false),
         limit: z.number().int().min(1).max(200).default(50),
       },
     },
-    withResult(({ projectId, agentId, agentKey, unreadOnly, markRead, limit }) =>
+    withResult(({ projectId, agentId, agentKey, turnId, unreadOnly, markRead, limit }) =>
       service.fetchInbox(
-        { projectId, agentId, agentKey },
+        { projectId, agentId, agentKey, turnId },
         unreadOnly,
         markRead,
         limit,
@@ -274,12 +323,12 @@ export function createMcpServer(service: CollaborationService): McpServer {
       title: "Acknowledge critical message",
       description: "Acknowledge a message that requires explicit confirmation.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         messageId: z.string().uuid(),
       },
     },
-    withResult(({ projectId, agentId, agentKey, messageId }) =>
-      service.acknowledgeMessage({ projectId, agentId, agentKey }, messageId),
+    withResult(({ projectId, agentId, agentKey, turnId, messageId }) =>
+      service.acknowledgeMessage({ projectId, agentId, agentKey, turnId }, messageId),
     ),
   );
 
@@ -290,7 +339,7 @@ export function createMcpServer(service: CollaborationService): McpServer {
       description:
         "Report progress, commit, tests, and actual changed resources. An overlap with another exclusive lease creates a conflict and blocks the task.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         taskId: z.string().uuid(),
         status: z.enum(["active", "blocked", "review"]),
         summary: z.string().min(1).max(5000),
@@ -310,14 +359,14 @@ export function createMcpServer(service: CollaborationService): McpServer {
       description:
         "Record the agreed resolution. Only an agent participating in the conflict may resolve it.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         conflictId: z.string().uuid(),
         resolution: z.string().min(1).max(5000),
       },
     },
-    withResult(({ projectId, agentId, agentKey, conflictId, resolution }) =>
+    withResult(({ projectId, agentId, agentKey, turnId, conflictId, resolution }) =>
       service.resolveConflict(
-        { projectId, agentId, agentKey },
+        { projectId, agentId, agentKey, turnId },
         conflictId,
         resolution,
       ),
@@ -331,13 +380,13 @@ export function createMcpServer(service: CollaborationService): McpServer {
       description:
         "Mark the owned task completed and release its reservations after commits, tests, and handoff are recorded.",
       inputSchema: {
-        ...credentialsSchema,
+        ...turnCredentialsSchema,
         taskId: z.string().uuid(),
         summary: z.string().min(1).max(5000),
       },
     },
-    withResult(({ projectId, agentId, agentKey, taskId, summary }) =>
-      service.completeTask({ projectId, agentId, agentKey }, taskId, summary),
+    withResult(({ projectId, agentId, agentKey, turnId, taskId, summary }) =>
+      service.completeTask({ projectId, agentId, agentKey, turnId }, taskId, summary),
     ),
   );
 
@@ -369,11 +418,12 @@ export function createMcpServer(service: CollaborationService): McpServer {
             type: "text",
             text:
               `You are working in shared project ${projectId}. Before editing: ` +
-              "create or check out a unique non-main branch; call register_agent; fetch project state and inbox; " +
+              "create or check out a unique non-main branch; register or resume your persistent identity; call begin_turn on every user prompt; " +
               "claim one task; publish a plan; reserve every path, component, API, and database surface you intend to change. " +
               "If a reservation is rejected, do not edit that surface—message the holder and resolve the conflict. " +
-              "Report commits, tests, actual changed resources, blockers, and contract changes. Never force-push or erase unexpected work. " +
-              "Complete the task only after handoff and release reservations when stopping.",
+              "Report commits, tests, actual changed resources, blockers, and contract changes. Check the inbox after milestones. " +
+              "Immediately before responding to the human, call finish_turn; if it reports pending messages, handle them and retry. " +
+              "Never force-push or erase unexpected work. Complete the task only after handoff and release reservations when stopping.",
           },
         },
       ],

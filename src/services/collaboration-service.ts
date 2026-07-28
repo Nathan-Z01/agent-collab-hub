@@ -3,7 +3,9 @@ import { normalizeResource } from "../domain/resources.js";
 import type {
   Agent,
   AgentRecommendation,
+  BeginTurnResult,
   ConflictRecord,
+  FinishTurnResult,
   Message,
   MessageKind,
   Plan,
@@ -38,10 +40,21 @@ export interface RegisterAgentRequest {
   capabilities?: string[] | undefined;
 }
 
+export interface ResumeAgentRequest {
+  projectId: string;
+  identityId: string;
+  identityKey: string;
+  client: string;
+  model?: string | undefined;
+  branch: string;
+  baseCommit?: string | undefined;
+}
+
 export interface AgentCredentials {
   projectId: string;
   agentId: string;
   agentKey: string;
+  turnId?: string | undefined;
 }
 
 export interface ReserveResourcesRequest extends AgentCredentials {
@@ -92,6 +105,7 @@ export class CollaborationService {
   registerAgent(request: RegisterAgentRequest): RegisteredAgent {
     this.repository.getProject(request.projectId);
     const agentKey = createAgentKey();
+    const identityKey = createAgentKey();
     const now = this.now();
     const agent = this.repository.registerAgent({
       projectId: request.projectId,
@@ -103,10 +117,60 @@ export class CollaborationService {
       baseCommit: request.baseCommit?.trim() || null,
       capabilities: normalizedCapabilities(request.capabilities ?? []),
       agentKeyHash: hashAgentKey(agentKey),
+      identityKeyHash: hashAgentKey(identityKey),
       now,
       staleBefore: now - this.agentStaleAfterMs,
     });
-    return { ...agent, agentKey };
+    return { ...agent, agentKey, identityKey };
+  }
+
+  resumeAgent(request: ResumeAgentRequest): RegisteredAgent {
+    const expectedIdentityKeyHash = this.repository.getIdentityKeyHash(
+      request.projectId,
+      request.identityId,
+    );
+    if (!agentKeysMatch(request.identityKey, expectedIdentityKeyHash)) {
+      throw new DomainError("authentication_failed", "The persistent identity key is invalid.");
+    }
+
+    const agentKey = createAgentKey();
+    const now = this.now();
+    const agent = this.repository.resumeAgent({
+      projectId: request.projectId,
+      identityId: request.identityId,
+      client: request.client.trim(),
+      model: request.model?.trim() || null,
+      branch: normalizeBranch(request.branch),
+      baseCommit: request.baseCommit?.trim() || null,
+      agentKeyHash: hashAgentKey(agentKey),
+      now,
+      staleBefore: now - this.agentStaleAfterMs,
+    });
+    return { ...agent, agentKey, identityKey: request.identityKey };
+  }
+
+  beginTurn(credentials: AgentCredentials): BeginTurnResult {
+    this.authenticate(credentials);
+    const result = this.repository.beginTurn(
+      credentials.projectId,
+      credentials.agentId,
+      this.now(),
+    );
+    return {
+      ...result,
+      state: this.repository.getProjectState(credentials.projectId, this.now()),
+    };
+  }
+
+  finishTurn(credentials: AgentCredentials): FinishTurnResult {
+    this.authenticate(credentials);
+    const turnId = requireTurnId(credentials);
+    return this.repository.finishTurn(
+      credentials.projectId,
+      credentials.agentId,
+      turnId,
+      this.now(),
+    );
   }
 
   heartbeat(credentials: AgentCredentials): Agent {
@@ -135,7 +199,7 @@ export class CollaborationService {
     baseCommit?: string,
     requiredCapabilities: string[] = [],
   ): Task {
-    this.authenticate(credentials);
+    this.authenticateForWork(credentials);
     return this.repository.createTask(
       {
         projectId: credentials.projectId,
@@ -150,7 +214,7 @@ export class CollaborationService {
   }
 
   claimTask(credentials: AgentCredentials, taskId: string): Task {
-    this.authenticate(credentials);
+    this.authenticateForWork(credentials);
     return this.repository.claimTask(
       credentials.projectId,
       taskId,
@@ -166,7 +230,7 @@ export class CollaborationService {
     resources: string[],
     contracts: string[],
   ): Plan {
-    this.authenticate(credentials);
+    this.authenticateForWork(credentials);
     return this.repository.savePlan({
       projectId: credentials.projectId,
       taskId,
@@ -179,7 +243,7 @@ export class CollaborationService {
   }
 
   reserveResources(request: ReserveResourcesRequest): ReservationAttempt {
-    this.authenticate(request);
+    this.authenticateForWork(request);
     const now = this.now();
     const resources = normalizeResources(request.resources);
     const result = this.repository.reserveResources({
@@ -215,7 +279,7 @@ export class CollaborationService {
     taskId?: string,
     resources: string[] = [],
   ): number {
-    this.authenticate(credentials);
+    this.authenticateForWork(credentials);
     return this.repository.releaseReservations(
       credentials.projectId,
       credentials.agentId,
@@ -234,7 +298,7 @@ export class CollaborationService {
     metadata: Record<string, unknown> = {},
     acknowledgementRequired = false,
   ): Message {
-    this.authenticate(credentials);
+    this.authenticateForWork(credentials);
     return this.repository.sendMessage({
       projectId: credentials.projectId,
       fromAgent: credentials.agentId,
@@ -255,20 +319,37 @@ export class CollaborationService {
     limit = 50,
   ): Message[] {
     this.authenticate(credentials);
+    if (credentials.turnId) {
+      this.repository.assertActiveTurn(
+        credentials.projectId,
+        credentials.agentId,
+        credentials.turnId,
+      );
+    }
     const messages = this.repository.fetchInbox(
       credentials.projectId,
       credentials.agentId,
       unreadOnly,
       limit,
     );
-    if (markRead && messages.length > 0) {
+    if (markRead) {
       const markedAt = this.now();
-      this.repository.markMessagesRead(
-        credentials.projectId,
-        credentials.agentId,
-        messages.map((message) => message.id),
-        markedAt,
-      );
+      if (messages.length > 0) {
+        this.repository.markMessagesRead(
+          credentials.projectId,
+          credentials.agentId,
+          messages.map((message) => message.id),
+          markedAt,
+        );
+      }
+      if (credentials.turnId) {
+        this.repository.recordTurnInboxCheck(
+          credentials.projectId,
+          credentials.agentId,
+          credentials.turnId,
+          markedAt,
+        );
+      }
       return messages.map((message) => ({
         ...message,
         readAt: message.readAt ?? new Date(markedAt).toISOString(),
@@ -278,7 +359,7 @@ export class CollaborationService {
   }
 
   acknowledgeMessage(credentials: AgentCredentials, messageId: string): Message {
-    this.authenticate(credentials);
+    this.authenticateForWork(credentials);
     return this.repository.acknowledgeMessage(
       credentials.projectId,
       credentials.agentId,
@@ -288,7 +369,7 @@ export class CollaborationService {
   }
 
   reportProgress(request: ReportProgressRequest): ProgressReport {
-    this.authenticate(request);
+    this.authenticateForWork(request);
     const now = this.now();
     const changedResources = normalizeResources(request.changedResources ?? []);
     const reservationConflicts = this.repository.findResourceConflicts(
@@ -330,7 +411,7 @@ export class CollaborationService {
     conflictId: string,
     resolution: string,
   ): ConflictRecord {
-    this.authenticate(credentials);
+    this.authenticateForWork(credentials);
     return this.repository.resolveConflict(
       credentials.projectId,
       conflictId,
@@ -341,7 +422,7 @@ export class CollaborationService {
   }
 
   completeTask(credentials: AgentCredentials, taskId: string, summary: string): Task {
-    this.authenticate(credentials);
+    this.authenticateForWork(credentials);
     return this.repository.completeTask(
       credentials.projectId,
       taskId,
@@ -357,7 +438,7 @@ export class CollaborationService {
   }
 
   recommendAgents(credentials: AgentCredentials, taskId: string): AgentRecommendation[] {
-    this.authenticate(credentials);
+    this.authenticateForWork(credentials);
     const state = this.repository.getProjectState(credentials.projectId, this.now());
     const task = state.tasks.find((candidate) => candidate.id === taskId);
     if (!task) {
@@ -433,6 +514,16 @@ export class CollaborationService {
     return agent;
   }
 
+  private authenticateForWork(credentials: AgentCredentials): Agent {
+    const agent = this.authenticate(credentials);
+    this.repository.assertActiveTurn(
+      credentials.projectId,
+      credentials.agentId,
+      requireTurnId(credentials),
+    );
+    return agent;
+  }
+
   private recordReservationConflicts(
     request: AgentCredentials & { taskId?: string | undefined; resources: string[] },
     reservationConflicts: ReservationConflict[],
@@ -494,6 +585,16 @@ function uniqueStrings(values: string[]): string[] {
 
 function normalizedCapabilities(values: string[]): string[] {
   return uniqueStrings(values.map((value) => value.toLowerCase()));
+}
+
+function requireTurnId(credentials: AgentCredentials): string {
+  if (!credentials.turnId) {
+    throw new DomainError(
+      "turn_required",
+      "Call begin_turn at the start of this prompt and include its turnId in project work.",
+    );
+  }
+  return credentials.turnId;
 }
 
 function normalizeBranch(branch: string): string {

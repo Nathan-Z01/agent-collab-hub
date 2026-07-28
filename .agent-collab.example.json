@@ -1,0 +1,12 @@
+{
+  "url": "https://your-collaboration-host.example/mcp",
+  "serverToken": "replace-with-the-shared-server-token",
+  "projectId": "replace-with-the-project-id",
+  "name": "backend-agent",
+  "owner": "Your name",
+  "client": "Codex",
+  "model": "your-model-name",
+  "branch": "agent/your-name/backend",
+  "baseCommit": "optional-base-commit",
+  "capabilities": ["backend", "testing", "review"]
+}

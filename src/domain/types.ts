@@ -30,8 +30,19 @@ export interface Project {
   createdAt: string;
 }
 
+export interface AgentIdentity {
+  id: string;
+  projectId: string;
+  name: string;
+  owner: string;
+  capabilities: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Agent {
   id: string;
+  identityId: string;
   projectId: string;
   name: string;
   owner: string;
@@ -47,6 +58,31 @@ export interface Agent {
 
 export interface RegisteredAgent extends Agent {
   agentKey: string;
+  identityKey: string;
+}
+
+export interface CoordinationTurn {
+  id: string;
+  projectId: string;
+  agentId: string;
+  status: "active" | "finished" | "superseded";
+  lastMessageRowId: number;
+  startedAt: string;
+  lastInboxCheckAt: string;
+  finishedAt: string | null;
+}
+
+export interface BeginTurnResult {
+  turn: CoordinationTurn;
+  inbox: Message[];
+  state: ProjectState;
+}
+
+export interface FinishTurnResult {
+  turn: CoordinationTurn;
+  readyToRespond: boolean;
+  pendingMessages: Message[];
+  reason: string | null;
 }
 
 export interface Task {
@@ -150,6 +186,7 @@ export interface ProgressUpdate {
 
 export interface ProjectState {
   project: Project;
+  identities: AgentIdentity[];
   agents: Agent[];
   tasks: Task[];
   plans: Plan[];

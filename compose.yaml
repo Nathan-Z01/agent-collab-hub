@@ -1,0 +1,18 @@
+services:
+  agent-collab-hub:
+    build: .
+    image: ghcr.io/nathan-z01/agent-collab-mcp:latest
+    restart: unless-stopped
+    ports:
+      - "${COLLAB_PORT:-8787}:8787"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8787
+      COLLAB_DB_PATH: /data/agent-collab.sqlite
+      COLLAB_MCP_TOKEN: ${COLLAB_MCP_TOKEN:?Set a secret with at least 24 characters}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
+    volumes:
+      - agent-collab-data:/data
+
+volumes:
+  agent-collab-data:
