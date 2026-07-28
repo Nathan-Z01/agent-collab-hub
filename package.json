@@ -1,6 +1,6 @@
 {
   "name": "agent-collab-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A shared MCP coordination server for AI coding agents working on the same project.",
   "type": "module",
   "license": "MIT",
@@ -27,6 +27,8 @@
   "files": [
     "bin/",
     "dist/",
+    "public/",
+    "docs/",
     "scripts/agent-collab-hook.mjs",
     "scripts/agent-collab-proxy.mjs",
     "scripts/clean-dist.mjs",

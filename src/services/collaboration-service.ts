@@ -495,6 +495,12 @@ export class CollaborationService {
     return this.repository.getProjectState(projectId, this.now());
   }
 
+  authenticateAgentForAce(credentials: AgentCredentials, requireActiveTurn: boolean): Agent {
+    return requireActiveTurn
+      ? this.authenticateForWork(credentials)
+      : this.authenticate(credentials);
+  }
+
   private authenticate(credentials: AgentCredentials): Agent {
     const agent = this.repository.getAgent(credentials.projectId, credentials.agentId);
     const expectedHash = this.repository.getAgentKeyHash(
@@ -599,7 +605,8 @@ function requireTurnId(credentials: AgentCredentials): string {
 
 function normalizeBranch(branch: string): string {
   const normalized = branch.trim();
-  if (!normalized || normalized === "main" || normalized === "master") {
+  const lowercase = normalized.toLowerCase();
+  if (!normalized || lowercase === "main" || lowercase === "master") {
     throw new DomainError(
       "validation_error",
       "Agents must use a non-default, task-specific branch rather than main or master.",
@@ -618,7 +625,7 @@ function normalizeBranch(branch: string): string {
     normalized.includes("..") ||
     normalized.includes("//") ||
     hasInvalidSegment ||
-    /[\u0000-\u001f\u007f~^:?*\\\s]/.test(normalized)
+    /[\u0000-\u001f\u007f~^:?*[\]\\\s]/.test(normalized)
   ) {
     throw new DomainError("validation_error", `Branch '${branch}' is not safe for agent work.`);
   }

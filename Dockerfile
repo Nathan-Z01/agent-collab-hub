@@ -13,6 +13,7 @@ ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts
 COPY --from=build /app/dist ./dist
+COPY public ./public
 RUN mkdir -p /data && chown node:node /data
 ENV HOST=0.0.0.0 PORT=8787 COLLAB_DB_PATH=/data/agent-collab.sqlite
 EXPOSE 8787

@@ -1,7 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
+import type { AceService } from "../ace/ace-service.js";
 import { DomainError } from "../domain/errors.js";
+import { log } from "../logger.js";
 import type { CollaborationService } from "../services/collaboration-service.js";
 
 const credentialsSchema = {
@@ -27,10 +29,10 @@ const messageKinds = [
   "note",
 ] as const;
 
-export function createMcpServer(service: CollaborationService): McpServer {
+export function createMcpServer(service: CollaborationService, aceService?: AceService): McpServer {
   const server = new McpServer({
     name: "agent-collab-mcp",
-    version: "0.2.0",
+    version: "0.3.0",
   });
 
   server.registerTool(
@@ -105,7 +107,24 @@ export function createMcpServer(service: CollaborationService): McpServer {
         "Call immediately before responding to the human. The turn cannot finish while new unread or acknowledgement-required messages are waiting.",
       inputSchema: turnCredentialsSchema,
     },
-    withResult((input) => service.finishTurn(input)),
+    withResult((input) => {
+      if (aceService) {
+        const agent = service.authenticateAgentForAce(input, true);
+        const activeRuns = aceService.listRunningRunsForAgent(
+          input.projectId,
+          agent.id,
+          agent.identityId,
+        );
+        if (activeRuns.length > 0) {
+          throw new DomainError(
+            "invalid_state",
+            "Finish or fail your active ACE run before ending this prompt.",
+            { activeRuns },
+          );
+        }
+      }
+      return service.finishTurn(input);
+    }),
   );
 
   server.registerTool(
@@ -401,6 +420,10 @@ export function createMcpServer(service: CollaborationService): McpServer {
     withResult((input) => service.getProjectState(input)),
   );
 
+  if (aceService) {
+    registerAceTools(server, service, aceService);
+  }
+
   server.registerPrompt(
     "agent_coordination_protocol",
     {
@@ -433,6 +456,256 @@ export function createMcpServer(service: CollaborationService): McpServer {
   return server;
 }
 
+function registerAceTools(
+  server: McpServer,
+  collaborationService: CollaborationService,
+  aceService: AceService,
+): void {
+  server.registerTool(
+    "create_ace_session",
+    {
+      title: "Create shared ACE session",
+      description:
+        "Create a multiplayer workspace on a dedicated branch. A configured sandbox provider can later provision its isolated environment.",
+      inputSchema: {
+        ...turnCredentialsSchema,
+        title: z.string().min(1).max(200),
+        summary: z.string().max(5000).default(""),
+        branch: z.string().min(1).max(240).optional(),
+        baseCommit: z.string().max(80).optional(),
+        taskId: z.string().uuid().optional(),
+        assignedAgentIdentityId: z.string().uuid().optional(),
+      },
+    },
+    withResult((input) => {
+      const agent = collaborationService.authenticateAgentForAce(input, true);
+      return aceService.createSession({
+        projectId: input.projectId,
+        title: input.title,
+        summary: input.summary,
+        branch: input.branch ?? agent.branch,
+        baseCommit: input.baseCommit ?? agent.baseCommit ?? undefined,
+        taskId: input.taskId,
+        assignedAgentIdentityId: input.assignedAgentIdentityId ?? agent.identityId,
+        actor: agentActor(agent),
+      });
+    }),
+  );
+
+  server.registerTool(
+    "get_ace_workspace",
+    {
+      title: "Read ACE workspace",
+      description:
+        "Read shared session context, plan, participants, prompt queue, and replayable events before doing workspace work.",
+      inputSchema: {
+        ...credentialsSchema,
+        sessionId: z.string().uuid(),
+        afterSequence: z.number().int().min(0).default(0),
+      },
+    },
+    withResult((input) => {
+      collaborationService.authenticateAgentForAce(input, false);
+      return aceService.getWorkspace(input.projectId, input.sessionId, input.afterSequence);
+    }),
+  );
+
+  server.registerTool(
+    "get_ace_team_pulse",
+    {
+      title: "Read ACE Team Pulse",
+      description: "Summarize active sessions, people, queued prompts, running agents, and recent events.",
+      inputSchema: credentialsSchema,
+    },
+    withResult((input) => {
+      collaborationService.authenticateAgentForAce(input, false);
+      return aceService.getPulse(input.projectId);
+    }),
+  );
+
+  server.registerTool(
+    "get_ace_assignments",
+    {
+      title: "Check queued ACE prompts",
+      description:
+        "List queued prompts compatible with this persistent identity and client. Prompt-start hooks call this so Codex or Claude sees waiting ACE work before starting new work.",
+      inputSchema: {
+        ...credentialsSchema,
+        limit: z.number().int().min(1).max(100).default(20),
+      },
+    },
+    withResult((input) => {
+      const agent = collaborationService.authenticateAgentForAce(input, false);
+      return {
+        assignments: aceService.listAssignments(
+          input.projectId,
+          agent.identityId,
+          agent.client,
+          agent.branch,
+          input.limit,
+        ),
+      };
+    }),
+  );
+
+  server.registerTool(
+    "join_ace_session",
+    {
+      title: "Join ACE session",
+      description:
+        "Register this coding agent in a shared ACE session and make its presence visible to teammates.",
+      inputSchema: {
+        ...turnCredentialsSchema,
+        sessionId: z.string().uuid(),
+        presence: z.enum(["online", "away", "offline"]).default("online"),
+      },
+    },
+    withResult((input) => {
+      const agent = collaborationService.authenticateAgentForAce(input, true);
+      return aceService.joinSession(
+        input.projectId,
+        input.sessionId,
+        agentActor(agent),
+        "agent",
+        input.presence,
+      );
+    }),
+  );
+
+  server.registerTool(
+    "update_ace_plan",
+    {
+      title: "Update collaborative ACE plan",
+      description:
+        "Replace the shared Markdown plan using optimistic concurrency. A stale expectedVersion is rejected rather than overwriting a teammate's edit.",
+      inputSchema: {
+        ...turnCredentialsSchema,
+        sessionId: z.string().uuid(),
+        markdown: z.string().max(128000),
+        expectedVersion: z.number().int().min(0),
+      },
+    },
+    withResult((input) => {
+      const agent = collaborationService.authenticateAgentForAce(input, true);
+      return aceService.updatePlan(
+        input.projectId,
+        input.sessionId,
+        input.markdown,
+        input.expectedVersion,
+        agentActor(agent),
+      );
+    }),
+  );
+
+  server.registerTool(
+    "post_ace_message",
+    {
+      title: "Post to ACE chat",
+      description: "Post an agent update into the canonical shared session timeline.",
+      inputSchema: {
+        ...turnCredentialsSchema,
+        sessionId: z.string().uuid(),
+        body: z.string().min(1).max(20000),
+      },
+    },
+    withResult((input) => {
+      const agent = collaborationService.authenticateAgentForAce(input, true);
+      return aceService.postChat(
+        input.projectId,
+        input.sessionId,
+        agentActor(agent),
+        input.body,
+      );
+    }),
+  );
+
+  server.registerTool(
+    "claim_ace_run",
+    {
+      title: "Claim next ACE prompt",
+      description:
+        "Atomically claim the oldest compatible queued prompt. Only one write-capable run can be active in a session at once.",
+      inputSchema: {
+        ...turnCredentialsSchema,
+        sessionId: z.string().uuid(),
+      },
+    },
+    withResult((input) => {
+      const agent = collaborationService.authenticateAgentForAce(input, true);
+      return {
+        run: aceService.claimNextRun(input.projectId, input.sessionId, {
+          agentId: agent.id,
+          identityId: agent.identityId,
+          client: agent.client,
+          branch: agent.branch,
+          actor: agentActor(agent),
+        }),
+      };
+    }),
+  );
+
+  server.registerTool(
+    "report_ace_run_progress",
+    {
+      title: "Report ACE run progress",
+      description: "Append a visible, durable progress event for the prompt currently owned by this agent.",
+      inputSchema: {
+        ...turnCredentialsSchema,
+        runId: z.string().uuid(),
+        body: z.string().min(1).max(20000),
+        metadata: z.record(z.unknown()).default({}),
+      },
+    },
+    withResult((input) => {
+      const agent = collaborationService.authenticateAgentForAce(input, true);
+      return aceService.reportRunProgress(
+        input.projectId,
+        input.runId,
+        agent.id,
+        agent.identityId,
+        agentActor(agent),
+        input.body,
+        input.metadata,
+      );
+    }),
+  );
+
+  server.registerTool(
+    "complete_ace_run",
+    {
+      title: "Finish ACE prompt",
+      description:
+        "Finish this agent's active ACE prompt. The next queued prompt becomes claimable only after this call.",
+      inputSchema: {
+        ...turnCredentialsSchema,
+        runId: z.string().uuid(),
+        outcome: z.enum(["completed", "failed"]),
+        error: z.string().max(5000).optional(),
+      },
+    },
+    withResult((input) => {
+      const agent = collaborationService.authenticateAgentForAce(input, true);
+      return aceService.finishRun(
+        input.projectId,
+        input.runId,
+        agent.id,
+        agent.identityId,
+        input.outcome,
+        input.error,
+        agentActor(agent),
+      );
+    }),
+  );
+}
+
+function agentActor(agent: {
+  id: string;
+  name: string;
+  client: string;
+}): { id: string; name: string; kind: "agent"; client: string } {
+  return { id: agent.id, name: agent.name, kind: "agent", client: agent.client };
+}
+
 function withResult<Input extends Record<string, unknown>, Output>(
   handler: (input: Input) => Output | Promise<Output>,
 ): (input: Input) => Promise<{
@@ -449,6 +722,11 @@ function withResult<Input extends Record<string, unknown>, Output>(
         ...(structuredContent ? { structuredContent } : {}),
       };
     } catch (error) {
+      if (!(error instanceof DomainError)) {
+        log("error", "MCP tool failed unexpectedly", {
+          error: error instanceof Error ? error.stack ?? error.message : String(error),
+        });
+      }
       const payload = errorPayload(error);
       return {
         content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],

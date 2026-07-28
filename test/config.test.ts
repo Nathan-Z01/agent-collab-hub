@@ -25,5 +25,34 @@ describe("server configuration", () => {
       ALLOWED_HOSTS: "collab.internal, LOCALHOST",
     });
     assert.deepEqual(config.allowedHosts, ["collab.internal", "localhost"]);
+    assert.equal(config.trustProxy, false);
+  });
+
+  test("parses explicit trusted-proxy mode and rejects split in-memory storage", () => {
+    assert.equal(loadConfig({ HOST: "127.0.0.1", TRUST_PROXY: "true" }).trustProxy, true);
+    assert.throws(
+      () => loadConfig({ HOST: "127.0.0.1", TRUST_PROXY: "sometimes" }),
+      (error: unknown) => error instanceof DomainError && error.code === "validation_error",
+    );
+    assert.throws(
+      () => loadConfig({ HOST: "127.0.0.1", COLLAB_DB_PATH: ":memory:" }),
+      (error: unknown) => error instanceof DomainError && /filesystem database/.test(error.message),
+    );
+  });
+
+  test("requires sandbox URL and token together and labels the declared isolation", () => {
+    assert.throws(
+      () => loadConfig({ HOST: "127.0.0.1", ACE_SANDBOX_API_URL: "https://sandbox.test" }),
+      (error: unknown) => error instanceof DomainError && error.code === "validation_error",
+    );
+    const config = loadConfig({
+      HOST: "127.0.0.1",
+      ACE_SANDBOX_API_URL: "https://sandbox.test",
+      ACE_SANDBOX_TOKEN: "sandbox-secret",
+      ACE_SANDBOX_PROVIDER_NAME: "firecracker-broker",
+      ACE_SANDBOX_ISOLATION: "microvm",
+    });
+    assert.equal(config.aceSandboxProviderName, "firecracker-broker");
+    assert.equal(config.aceSandboxIsolation, "microvm");
   });
 });
